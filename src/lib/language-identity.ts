@@ -92,10 +92,12 @@ export function searchLanguageCodes<T extends { code: string; name: string }>(
  *   and owns the code, so true. A re-read could only be older than that.
  * - It failed: the worker may have stopped after publishing this language, so
  *   the request's failure says nothing either way. Use a re-read that actually
- *   succeeded. If that read failed too, assume published: an autosave that
- *   wrongly says "published" gets a 409 naming the owner and changes nothing,
- *   while one that wrongly says "unpublished" would unpublish the language and
- *   give the code back.
+ *   succeeded. If that read failed too, assume published. Wrongly assuming
+ *   "published" means the page's saves get a 409 naming the owner and write
+ *   nothing (document edits included) until the super admin runs the
+ *   transfer again, which the still-showing Transfer button allows. Wrongly
+ *   assuming "unpublished" would silently unpublish the language and give the
+ *   code back. The first is recoverable on the page; the second isn't.
  */
 export function publishedAfterTransfer(
   succeeded: boolean,
