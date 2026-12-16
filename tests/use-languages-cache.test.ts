@@ -213,7 +213,12 @@ describe("languageSaveMutationOptions — org travels in the variables", () => {
       body: { document: "x" },
       org: "alpha",
     });
-    for (const key of invalidatedKeys(invalidateSpy)) {
+    // The language registry (#487) is one table for every org, so its key
+    // carries no org; every org-scoped key must be the mutate-time org.
+    const keys = invalidatedKeys(invalidateSpy);
+    expect(keys).toContainEqual([...languageQueryKeys.registry]);
+    for (const key of keys) {
+      if (key[0] === languageQueryKeys.registry[0]) continue;
       expect(key).toContain("alpha");
     }
     // The seed and the cancel are pinned to the mutate-time org too.

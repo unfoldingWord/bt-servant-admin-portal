@@ -2,6 +2,7 @@ import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { faSpinnerThird } from "@fortawesome/pro-light-svg-icons";
 import { FontAwesomeIcon } from "@fortawesome/react-fontawesome";
 import { Save } from "lucide-react";
+import { useQueryClient } from "@tanstack/react-query";
 import { useBlocker } from "react-router";
 
 import { useAuthStore } from "@/lib/auth-store";
@@ -15,7 +16,11 @@ import {
   isDefaultBlockedDeleteError,
   selectLanguageMutationBanner,
 } from "@/lib/language-error-surface";
-import { LanguageForbiddenError } from "@/lib/languages-api";
+import { publishedAfterTransfer } from "@/lib/language-identity";
+import {
+  LanguageCodeConflictError,
+  LanguageForbiddenError,
+} from "@/lib/languages-api";
 import {
   classifyMutationSettle,
   reconcileReanchor,
@@ -34,12 +39,14 @@ import {
 import { useUiStore } from "@/lib/ui-store";
 import { useDebounced } from "@/hooks/use-debounced";
 import {
+  fetchLanguageNow,
   useDeleteLanguage,
   useLanguage,
   useLanguages,
   useOrgDefaultLanguage,
   useSaveLanguage,
   useSetOrgDefaultLanguage,
+  useTransferLanguageCode,
 } from "@/hooks/use-languages";
 import { useLanguageScaffold } from "@/hooks/use-language-scaffold";
 import type { MarkdownHeading } from "@/types/markdown";
@@ -54,6 +61,10 @@ import {
   AlertDialogTitle,
 } from "@/components/ui/alert-dialog";
 import { Button } from "@/components/ui/button";
+import {
+  LanguageCodeBar,
+  type LanguageIdentityChange,
+} from "@/components/language-code-bar";
 import { LanguageSelector } from "@/components/language-selector";
 import {
   MarkdownEditor,
@@ -277,7 +288,13 @@ export function LanguagesPage() {
   }, [selectedLanguage, languageQuery.data]);
 
   const isDirty = draft !== lastSyncedDoc;
-  const isSaving = saveLanguage.isPending;
+  // #487 — true from the moment a code transfer starts until the page has
+  // re-read the language afterwards. The worker publishes the target partway
+  // through a transfer, so until we know the outcome every PUT from this page
+  // (autosave, Save, Publish, a code change) would carry a stale `published`
+  // and could unpublish the target. Every save path waits on `isSaving`.
+  const [transferBusy, setTransferBusy] = useState(false);
+  const isSaving = saveLanguage.isPending || transferBusy;
   const hasSelection = selectedLanguage !== null && languageQuery.data;
   // Local editor state is synced to the CURRENT selection. Gate Publish/Unpublish
   // on this, not on `languageQuery.data?.name === selectedLanguage`: a cache HIT
@@ -387,7 +404,7 @@ export function LanguagesPage() {
   // explicitly retries the failed doc).
   useEffect(() => {
     if (!selectedLanguage) return;
-    if (saveLanguage.isPending) return;
+    if (isSaving) return;
     // Local editor state must belong to the current selection. On a
     // discard-and-switch the selection flips to B in a render where `draft`,
     // `lastSyncedLabel` and `lastSyncedPublished` are still A's, before the sync
@@ -416,7 +433,7 @@ export function LanguagesPage() {
   }, [
     draft,
     debouncedDraft,
-    saveLanguage.isPending,
+    isSaving,
     lastSyncedDoc,
     lastFailedDoc,
     performSave,
@@ -685,6 +702,127 @@ export function LanguagesPage() {
     ]
   );
 
+  // #487 — save the selected language's code and variant. Same shape as
+  // handleSetPublished: the current draft and the published flag we know the
+  // server holds ride along, and the settle is gated on the selection being
+  // the one this change targeted.
+  const handleChangeIdentity = useCallback(
+    async (change: LanguageIdentityChange) => {
+      if (!selectedLanguage) return;
+      const name = selectedLanguage;
+      const doc = draft;
+      const target: SelectionTarget = { org: contextOrg, language: name };
+      const targetGen = syncGenRef.current;
+      try {
+        await saveLanguage.mutateAsync({
+          name,
+          org: contextOrg,
+          body: {
+            label: lastSyncedLabel,
+            document: doc,
+            published: lastSyncedPublished,
+            code: change.code,
+            variant: change.variant,
+          },
+        });
+      } catch (e) {
+        // The code bar shows this failure inline; clear it from the mutation
+        // so the page banner doesn't show it a second time.
+        saveLanguage.reset();
+        throw e;
+      }
+      const action = classifyMutationSettle(
+        target,
+        liveSelectionTarget(),
+        targetGen,
+        syncGenRef.current
+      );
+      if (action === "resync") {
+        reconcileAfterReentry({
+          document: doc,
+          published: lastSyncedPublished,
+          label: lastSyncedLabel,
+        });
+      } else if (action === "apply") {
+        setLastSyncedDoc(doc);
+      }
+    },
+    [
+      contextOrg,
+      draft,
+      lastSyncedLabel,
+      lastSyncedPublished,
+      reconcileAfterReentry,
+      saveLanguage,
+      selectedLanguage,
+    ]
+  );
+
+  // #487 — super admin: move a language code to the selected language. The
+  // worker publishes this language as part of the transfer, so the published
+  // flag we know the server holds must move to true here. Otherwise the next
+  // autosave would send `published: false`, unpublish the language and give
+  // the code straight back.
+  const transferCode = useTransferLanguageCode();
+  const queryClient = useQueryClient();
+  const handleTransferCode = useCallback(
+    async (key: string) => {
+      const homeOrg = contextOrg ?? user?.org;
+      if (!selectedLanguage || !homeOrg) return;
+      const name = selectedLanguage;
+      const target: SelectionTarget = { org: contextOrg, language: name };
+      const targetGen = syncGenRef.current;
+      setTransferBusy(true);
+      let succeeded = false;
+      try {
+        await transferCode.mutateAsync({ key, org: homeOrg, language: name });
+        succeeded = true;
+      } finally {
+        // A failed transfer may still have published this language (the
+        // worker stops partway), so re-read the row with fetchQuery, which
+        // rejects on a failed read. refetch() would resolve with the stale
+        // cached row instead. A success needs no re-read.
+        let reread: { ok: true; published: boolean } | { ok: false } = {
+          ok: false,
+        };
+        if (!succeeded) {
+          try {
+            const row = await fetchLanguageNow(queryClient, name, contextOrg);
+            reread = { ok: true, published: row.published === true };
+          } catch {
+            // Leave ok: false; publishedAfterTransfer decides.
+          }
+        }
+        const published = publishedAfterTransfer(succeeded, reread);
+        const action = classifyMutationSettle(
+          target,
+          liveSelectionTarget(),
+          targetGen,
+          syncGenRef.current
+        );
+        if (action === "resync") {
+          reconcileAfterReentry({
+            document: lastSyncedDocRef.current,
+            published,
+            label: lastSyncedLabel,
+          });
+        } else if (action === "apply") {
+          setLastSyncedPublished(published);
+        }
+        setTransferBusy(false);
+      }
+    },
+    [
+      contextOrg,
+      lastSyncedLabel,
+      queryClient,
+      reconcileAfterReentry,
+      selectedLanguage,
+      transferCode,
+      user?.org,
+    ]
+  );
+
   // #286 — set (`name`) or clear (`null`) the org default. mutateAsync so
   // the selector's clear-confirmation dialog can await it and render its
   // failure inline (#102 pattern), and so the set path can surface its own
@@ -819,9 +957,9 @@ export function LanguagesPage() {
               publishRights={publishRights}
               onDeleteLanguage={handleDeleteLanguage}
               onSetPublished={handleSetPublished}
-              isCreating={saveLanguage.isPending}
+              isCreating={isSaving}
               isDeleting={deleteLanguage.isPending}
-              isSettingPublished={saveLanguage.isPending}
+              isSettingPublished={isSaving}
               showDrafts={showDrafts}
               onToggleShowDrafts={setShowDrafts}
               canCreate={canCreate}
@@ -862,6 +1000,28 @@ export function LanguagesPage() {
         </div>
       </div>
 
+      {/* #487 — code, variant and registry owner of the selected language.
+          Rendered once the editor's locals are synced to this row, so a
+          code change can't carry another language's draft. */}
+      {detailReady && languageQuery.data && (contextOrg ?? user?.org) && (
+        <LanguageCodeBar
+          language={languageQuery.data}
+          org={(contextOrg ?? user?.org)!}
+          readOnlyReason={
+            !canEditSelected
+              ? "You don't have edit rights on this language."
+              : lastSyncedPublished && !canPublishSelected
+                ? "Changing a published language's code needs publish rights."
+                : null
+          }
+          isSuperAdmin={user?.isSuperAdmin === true}
+          isSaving={isSaving}
+          onChangeIdentity={handleChangeIdentity}
+          onTransfer={handleTransferCode}
+          isTransferring={transferBusy}
+        />
+      )}
+
       {error && (
         <div
           className="bg-destructive/10 text-destructive border-destructive border-l-2 px-6 py-3 text-sm"
@@ -877,7 +1037,11 @@ export function LanguagesPage() {
           role="alert"
           aria-live="polite"
         >
-          Save failed: {genericMutationError.message}
+          {/* #487 — the worker's 409 is a complete sentence naming the
+              owner, so it stands on its own. */}
+          {genericMutationError instanceof LanguageCodeConflictError
+            ? genericMutationError.message
+            : `Save failed: ${genericMutationError.message}`}
         </div>
       )}
 

@@ -3,6 +3,30 @@ export interface Language {
   label?: string;
   document: string;
   published?: boolean;
+  // worker#487 — ISO 639-3 code of an individual language (e.g. "arb") and an
+  // optional variant. A PUBLISHED language with a code holds that code in the
+  // global registry, so no other org can publish it.
+  code?: string;
+  variant?: LanguageVariant;
+}
+
+export type LanguageVariant = "dcv";
+
+// One row of the worker's ISO 639-3 list (individual languages only).
+export interface LanguageCodeEntry {
+  code: string;
+  name: string;
+}
+
+// Who holds a registry key ("arb", or "ind-dcv" with a variant).
+export interface LanguageRegistryEntry {
+  key: string;
+  org: string;
+  language: string;
+  code: string;
+  variant?: LanguageVariant;
+  label?: string;
+  updatedAt: string;
 }
 
 export interface OrgLanguages {
