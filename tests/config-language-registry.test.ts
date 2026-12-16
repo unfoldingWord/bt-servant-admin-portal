@@ -167,22 +167,26 @@ describe("config — language code transfer (#487)", () => {
   });
 });
 
-describe("config authz — #487 code/variant are edit fields", () => {
+describe("config authz — #487 code/variant verbs", () => {
   const { computeRequiredVerbsForPut } = __testInternals;
   const current = { document: "# d\n", published: true, code: "arb" };
 
-  it("changing the code demands edit (a publish-only shepherd can't recode)", () => {
-    expect(
-      computeRequiredVerbsForPut({ ...current, code: "apc" }, current)
-    ).toEqual(["edit"]);
+  it("recoding a published language demands edit and publish (it moves a global claim)", () => {
+    for (const change of [
+      { code: "apc" },
+      { code: null },
+      { variant: "dcv" },
+    ]) {
+      expect(
+        computeRequiredVerbsForPut({ ...current, ...change }, current)
+      ).toEqual(["edit", "publish"]);
+    }
   });
 
-  it("clearing the code or setting a variant demands edit", () => {
+  it("recoding a draft demands edit only (a draft holds no claim)", () => {
+    const draft = { ...current, published: false };
     expect(
-      computeRequiredVerbsForPut({ ...current, code: null }, current)
-    ).toEqual(["edit"]);
-    expect(
-      computeRequiredVerbsForPut({ ...current, variant: "dcv" }, current)
+      computeRequiredVerbsForPut({ ...draft, code: "apc" }, draft)
     ).toEqual(["edit"]);
   });
 

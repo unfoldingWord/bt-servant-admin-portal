@@ -219,6 +219,8 @@ export function LanguagesPage() {
   draftRef.current = draft;
   const lastSyncedDocRef = useRef("");
   lastSyncedDocRef.current = lastSyncedDoc;
+  const lastSyncedPublishedRef = useRef(false);
+  lastSyncedPublishedRef.current = lastSyncedPublished;
   // Reconcile the editor's locals when a successful mutation settles onto a
   // selection whose locals were re-anchored mid-flight ("resync"). Applied
   // SYNCHRONOUSLY in the settle callback — not bounced through the sync effect —
@@ -285,7 +287,13 @@ export function LanguagesPage() {
   }, [selectedLanguage, languageQuery.data]);
 
   const isDirty = draft !== lastSyncedDoc;
-  const isSaving = saveLanguage.isPending;
+  // #487 — true from the moment a code transfer starts until the page has
+  // re-read the language afterwards. The worker publishes the target partway
+  // through a transfer, so until we know the outcome every PUT from this page
+  // (autosave, Save, Publish, a code change) would carry a stale `published`
+  // and could unpublish the target. Every save path waits on `isSaving`.
+  const [transferBusy, setTransferBusy] = useState(false);
+  const isSaving = saveLanguage.isPending || transferBusy;
   const hasSelection = selectedLanguage !== null && languageQuery.data;
   // Local editor state is synced to the CURRENT selection. Gate Publish/Unpublish
   // on this, not on `languageQuery.data?.name === selectedLanguage`: a cache HIT
@@ -395,7 +403,7 @@ export function LanguagesPage() {
   // explicitly retries the failed doc).
   useEffect(() => {
     if (!selectedLanguage) return;
-    if (saveLanguage.isPending) return;
+    if (isSaving) return;
     // Local editor state must belong to the current selection. On a
     // discard-and-switch the selection flips to B in a render where `draft`,
     // `lastSyncedLabel` and `lastSyncedPublished` are still A's, before the sync
@@ -424,7 +432,7 @@ export function LanguagesPage() {
   }, [
     draft,
     debouncedDraft,
-    saveLanguage.isPending,
+    isSaving,
     lastSyncedDoc,
     lastFailedDoc,
     performSave,
@@ -704,17 +712,24 @@ export function LanguagesPage() {
       const doc = draft;
       const target: SelectionTarget = { org: contextOrg, language: name };
       const targetGen = syncGenRef.current;
-      await saveLanguage.mutateAsync({
-        name,
-        org: contextOrg,
-        body: {
-          label: lastSyncedLabel,
-          document: doc,
-          published: lastSyncedPublished,
-          code: change.code,
-          variant: change.variant,
-        },
-      });
+      try {
+        await saveLanguage.mutateAsync({
+          name,
+          org: contextOrg,
+          body: {
+            label: lastSyncedLabel,
+            document: doc,
+            published: lastSyncedPublished,
+            code: change.code,
+            variant: change.variant,
+          },
+        });
+      } catch (e) {
+        // The code bar shows this failure inline; clear it from the mutation
+        // so the page banner doesn't show it a second time.
+        saveLanguage.reset();
+        throw e;
+      }
       const action = classifyMutationSettle(
         target,
         liveSelectionTarget(),
@@ -755,25 +770,42 @@ export function LanguagesPage() {
       const name = selectedLanguage;
       const target: SelectionTarget = { org: contextOrg, language: name };
       const targetGen = syncGenRef.current;
-      await transferCode.mutateAsync({ key, org: homeOrg, language: name });
-      const action = classifyMutationSettle(
-        target,
-        liveSelectionTarget(),
-        targetGen,
-        syncGenRef.current
-      );
-      if (action === "resync") {
-        reconcileAfterReentry({
-          document: lastSyncedDocRef.current,
-          published: true,
-          label: lastSyncedLabel,
-        });
-      } else if (action === "apply") {
-        setLastSyncedPublished(true);
+      setTransferBusy(true);
+      let succeeded = false;
+      try {
+        await transferCode.mutateAsync({ key, org: homeOrg, language: name });
+        succeeded = true;
+      } finally {
+        // Success or failure, take `published` from the server: a transfer
+        // that stopped after its publish step has published this language
+        // even though the request failed. If the re-read fails too, assume
+        // published after a success and keep what we had after a failure.
+        const fresh = await languageQuery.refetch().catch(() => null);
+        const published =
+          fresh?.data?.name === name && fresh.data.published !== undefined
+            ? fresh.data.published
+            : succeeded || lastSyncedPublishedRef.current;
+        const action = classifyMutationSettle(
+          target,
+          liveSelectionTarget(),
+          targetGen,
+          syncGenRef.current
+        );
+        if (action === "resync") {
+          reconcileAfterReentry({
+            document: lastSyncedDocRef.current,
+            published,
+            label: lastSyncedLabel,
+          });
+        } else if (action === "apply") {
+          setLastSyncedPublished(published);
+        }
+        setTransferBusy(false);
       }
     },
     [
       contextOrg,
+      languageQuery,
       lastSyncedLabel,
       reconcileAfterReentry,
       selectedLanguage,
@@ -916,9 +948,9 @@ export function LanguagesPage() {
               publishRights={publishRights}
               onDeleteLanguage={handleDeleteLanguage}
               onSetPublished={handleSetPublished}
-              isCreating={saveLanguage.isPending}
+              isCreating={isSaving}
               isDeleting={deleteLanguage.isPending}
-              isSettingPublished={saveLanguage.isPending}
+              isSettingPublished={isSaving}
               showDrafts={showDrafts}
               onToggleShowDrafts={setShowDrafts}
               canCreate={canCreate}
@@ -966,12 +998,14 @@ export function LanguagesPage() {
         <LanguageCodeBar
           language={languageQuery.data}
           org={(contextOrg ?? user?.org)!}
-          canEdit={canEditSelected}
+          canEdit={
+            canEditSelected && (lastSyncedPublished ? canPublishSelected : true)
+          }
           isSuperAdmin={user?.isSuperAdmin === true}
           isSaving={isSaving}
           onChangeIdentity={handleChangeIdentity}
           onTransfer={handleTransferCode}
-          isTransferring={transferCode.isPending}
+          isTransferring={transferBusy}
         />
       )}
 

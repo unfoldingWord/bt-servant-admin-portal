@@ -68,6 +68,8 @@ export function LanguageCodeBar({
   const registry = useLanguageRegistry();
   const [pickerOpen, setPickerOpen] = useState(false);
   const [variantError, setVariantError] = useState<string | null>(null);
+  // The owner the open transfer dialog is about, captured when it opened.
+  const [transferOf, setTransferOf] = useState<HeldElsewhere | null>(null);
   const ownership = codeOwnership(language, org, registry.data);
   const hasCode = Boolean(language.code);
 
@@ -117,12 +119,31 @@ export function LanguageCodeBar({
       />
 
       {isSuperAdmin && ownership.kind === "held-elsewhere" && (
-        <TransferControl
-          ownership={ownership}
+        <Button
+          variant="ghost"
+          size="sm"
+          className="h-7"
+          onClick={() => setTransferOf(ownership)}
+          disabled={isSaving}
+          title={isSaving ? "Wait for the save to finish." : undefined}
+        >
+          <ArrowRightLeft className="mr-1.5 size-3.5" />
+          Transfer {ownership.key} here
+        </Button>
+      )}
+
+      {/* Mounted while open, not while the code is held elsewhere: a transfer
+          that fails partway can flip ownership (the registry may already
+          point here), and the dialog must stay to show the error and let the
+          super admin run it again. */}
+      {transferOf && (
+        <TransferDialog
+          ownership={transferOf}
           language={language}
           org={org}
           onTransfer={onTransfer}
           isTransferring={isTransferring}
+          onClose={() => setTransferOf(null)}
         />
       )}
 
@@ -200,48 +221,40 @@ function OwnershipStatus({
   }
 }
 
-function TransferControl({
+type HeldElsewhere = Extract<CodeOwnership, { kind: "held-elsewhere" }>;
+
+function TransferDialog({
   ownership,
   language,
   org,
   onTransfer,
   isTransferring,
+  onClose,
 }: {
-  ownership: Extract<CodeOwnership, { kind: "held-elsewhere" }>;
+  ownership: HeldElsewhere;
   language: Language;
   org: string;
   onTransfer: (key: string) => Promise<void>;
   isTransferring: boolean;
+  onClose: () => void;
 }) {
-  const [open, setOpen] = useState(false);
   const [error, setError] = useState<string | null>(null);
   const name = language.label || language.name;
 
   const confirm = () => {
     setError(null);
     onTransfer(ownership.key)
-      .then(() => setOpen(false))
+      .then(onClose)
       .catch((e: unknown) => setError(errorText(e)));
   };
 
   return (
     <AlertDialog
-      open={open}
+      open
       onOpenChange={(next) => {
-        if (isTransferring) return;
-        setOpen(next);
-        if (!next) setError(null);
+        if (!next && !isTransferring) onClose();
       }}
     >
-      <Button
-        variant="ghost"
-        size="sm"
-        className="h-7"
-        onClick={() => setOpen(true)}
-      >
-        <ArrowRightLeft className="mr-1.5 size-3.5" />
-        Transfer {ownership.key} here
-      </Button>
       <AlertDialogContent>
         <AlertDialogHeader>
           <AlertDialogTitle>
@@ -268,7 +281,11 @@ function TransferControl({
           </AlertDialogCancel>
           {/* Plain Button: AlertDialogAction closes before an error can show (#102). */}
           <Button onClick={confirm} disabled={isTransferring}>
-            {isTransferring ? "Transferring…" : "Transfer"}
+            {isTransferring
+              ? "Transferring…"
+              : error
+                ? "Run transfer again"
+                : "Transfer"}
           </Button>
         </AlertDialogFooter>
       </AlertDialogContent>
@@ -333,16 +350,19 @@ function CodePickerDialog({
           value={query}
           onChange={(e) => setQuery(e.target.value)}
           onKeyDown={(e) => {
-            const first = results[0];
-            if (e.key === "Enter" && first && !isSaving) save(first.code);
+            // Enter saves only an exact code, never "whatever ranks first".
+            const exact = results.find(
+              (c) => c.code === query.trim().toLowerCase()
+            );
+            if (e.key === "Enter" && exact && !isSaving) save(exact.code);
           }}
           aria-label="Search language codes"
         />
 
         <div
           className="-mx-1 max-h-72 overflow-y-auto"
-          role="listbox"
           aria-label="Language codes"
+          role="group"
         >
           {codes.isPending && (
             <p className="text-muted-foreground px-2 py-3 text-sm">
@@ -363,11 +383,10 @@ function CodePickerDialog({
             <button
               key={c.code}
               type="button"
-              role="option"
-              aria-selected={c.code === language.code}
+              aria-current={c.code === language.code ? "true" : undefined}
               disabled={isSaving}
               onClick={() => save(c.code)}
-              className="hover:bg-accent focus-visible:bg-accent focus-visible:ring-ring flex w-full items-baseline gap-3 rounded-sm px-2 py-1.5 text-left text-sm outline-none focus-visible:ring-2 disabled:opacity-50 aria-selected:font-medium"
+              className="hover:bg-accent focus-visible:bg-accent focus-visible:ring-ring flex w-full items-baseline gap-3 rounded-sm px-2 py-1.5 text-left text-sm outline-none focus-visible:ring-2 disabled:opacity-50 aria-[current=true]:font-medium"
             >
               <span className="w-10 shrink-0 font-mono text-[#014263] dark:text-[#70C9CC]">
                 {c.code}

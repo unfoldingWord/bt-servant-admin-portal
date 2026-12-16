@@ -349,7 +349,12 @@ function computeRequiredVerbsForPut(
   ) {
     verbs.push("edit");
   }
-  if (publishChanged) verbs.push("publish");
+  // worker#487 — recoding a PUBLISHED language moves its claim in the global
+  // registry: it reserves the new code against every other org and frees the
+  // old one. That is a publishing act, so it needs publish rights as well.
+  if (publishChanged || (identityChanged && currentPublished)) {
+    verbs.push("publish");
+  }
   return verbs;
 }
 
