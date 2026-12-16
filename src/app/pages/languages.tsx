@@ -15,7 +15,10 @@ import {
   isDefaultBlockedDeleteError,
   selectLanguageMutationBanner,
 } from "@/lib/language-error-surface";
-import { LanguageForbiddenError } from "@/lib/languages-api";
+import {
+  LanguageCodeConflictError,
+  LanguageForbiddenError,
+} from "@/lib/languages-api";
 import {
   classifyMutationSettle,
   reconcileReanchor,
@@ -40,6 +43,7 @@ import {
   useOrgDefaultLanguage,
   useSaveLanguage,
   useSetOrgDefaultLanguage,
+  useTransferLanguageCode,
 } from "@/hooks/use-languages";
 import { useLanguageScaffold } from "@/hooks/use-language-scaffold";
 import type { MarkdownHeading } from "@/types/markdown";
@@ -54,6 +58,10 @@ import {
   AlertDialogTitle,
 } from "@/components/ui/alert-dialog";
 import { Button } from "@/components/ui/button";
+import {
+  LanguageCodeBar,
+  type LanguageIdentityChange,
+} from "@/components/language-code-bar";
 import { LanguageSelector } from "@/components/language-selector";
 import {
   MarkdownEditor,
@@ -685,6 +693,95 @@ export function LanguagesPage() {
     ]
   );
 
+  // #487 — save the selected language's code and variant. Same shape as
+  // handleSetPublished: the current draft and the published flag we know the
+  // server holds ride along, and the settle is gated on the selection being
+  // the one this change targeted.
+  const handleChangeIdentity = useCallback(
+    async (change: LanguageIdentityChange) => {
+      if (!selectedLanguage) return;
+      const name = selectedLanguage;
+      const doc = draft;
+      const target: SelectionTarget = { org: contextOrg, language: name };
+      const targetGen = syncGenRef.current;
+      await saveLanguage.mutateAsync({
+        name,
+        org: contextOrg,
+        body: {
+          label: lastSyncedLabel,
+          document: doc,
+          published: lastSyncedPublished,
+          code: change.code,
+          variant: change.variant,
+        },
+      });
+      const action = classifyMutationSettle(
+        target,
+        liveSelectionTarget(),
+        targetGen,
+        syncGenRef.current
+      );
+      if (action === "resync") {
+        reconcileAfterReentry({
+          document: doc,
+          published: lastSyncedPublished,
+          label: lastSyncedLabel,
+        });
+      } else if (action === "apply") {
+        setLastSyncedDoc(doc);
+      }
+    },
+    [
+      contextOrg,
+      draft,
+      lastSyncedLabel,
+      lastSyncedPublished,
+      reconcileAfterReentry,
+      saveLanguage,
+      selectedLanguage,
+    ]
+  );
+
+  // #487 — super admin: move a language code to the selected language. The
+  // worker publishes this language as part of the transfer, so the published
+  // flag we know the server holds must move to true here. Otherwise the next
+  // autosave would send `published: false`, unpublish the language and give
+  // the code straight back.
+  const transferCode = useTransferLanguageCode();
+  const handleTransferCode = useCallback(
+    async (key: string) => {
+      const homeOrg = contextOrg ?? user?.org;
+      if (!selectedLanguage || !homeOrg) return;
+      const name = selectedLanguage;
+      const target: SelectionTarget = { org: contextOrg, language: name };
+      const targetGen = syncGenRef.current;
+      await transferCode.mutateAsync({ key, org: homeOrg, language: name });
+      const action = classifyMutationSettle(
+        target,
+        liveSelectionTarget(),
+        targetGen,
+        syncGenRef.current
+      );
+      if (action === "resync") {
+        reconcileAfterReentry({
+          document: lastSyncedDocRef.current,
+          published: true,
+          label: lastSyncedLabel,
+        });
+      } else if (action === "apply") {
+        setLastSyncedPublished(true);
+      }
+    },
+    [
+      contextOrg,
+      lastSyncedLabel,
+      reconcileAfterReentry,
+      selectedLanguage,
+      transferCode,
+      user?.org,
+    ]
+  );
+
   // #286 — set (`name`) or clear (`null`) the org default. mutateAsync so
   // the selector's clear-confirmation dialog can await it and render its
   // failure inline (#102 pattern), and so the set path can surface its own
@@ -862,6 +959,22 @@ export function LanguagesPage() {
         </div>
       </div>
 
+      {/* #487 — code, variant and registry owner of the selected language.
+          Rendered once the editor's locals are synced to this row, so a
+          code change can't carry another language's draft. */}
+      {detailReady && languageQuery.data && (contextOrg ?? user?.org) && (
+        <LanguageCodeBar
+          language={languageQuery.data}
+          org={(contextOrg ?? user?.org)!}
+          canEdit={canEditSelected}
+          isSuperAdmin={user?.isSuperAdmin === true}
+          isSaving={isSaving}
+          onChangeIdentity={handleChangeIdentity}
+          onTransfer={handleTransferCode}
+          isTransferring={transferCode.isPending}
+        />
+      )}
+
       {error && (
         <div
           className="bg-destructive/10 text-destructive border-destructive border-l-2 px-6 py-3 text-sm"
@@ -877,7 +990,11 @@ export function LanguagesPage() {
           role="alert"
           aria-live="polite"
         >
-          Save failed: {genericMutationError.message}
+          {/* #487 — the worker's 409 is a complete sentence naming the
+              owner, so it stands on its own. */}
+          {genericMutationError instanceof LanguageCodeConflictError
+            ? genericMutationError.message
+            : `Save failed: ${genericMutationError.message}`}
         </div>
       )}
 

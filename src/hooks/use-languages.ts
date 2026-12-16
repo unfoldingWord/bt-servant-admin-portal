@@ -8,6 +8,7 @@ import {
 import * as languagesApi from "@/lib/languages-api";
 import type {
   Language,
+  LanguageVariant,
   OrgDefaultLanguage,
   OrgLanguages,
 } from "@/types/language";
@@ -23,6 +24,9 @@ const keys = {
   // literally named "default" — the same collision worker#236 avoided by
   // naming the route `languages-default` instead of `languages/default`.
   orgDefault: (org: string | null) => ["languages-default", org] as const,
+  // worker#487 — org-less: one registry and one code list for every org.
+  registry: ["language-registry"] as const,
+  codes: ["language-codes"] as const,
 };
 
 function normalize(org?: string | null): string | null {
@@ -48,7 +52,13 @@ export function useLanguage(name: string | null, org?: string | null) {
 
 export interface LanguageSaveTarget {
   name: string;
-  body: { label?: string; document: string; published?: boolean };
+  body: {
+    label?: string;
+    document: string;
+    published?: boolean;
+    code?: string | null;
+    variant?: LanguageVariant | null;
+  };
   org: string | null;
 }
 
@@ -96,6 +106,8 @@ export function languageSaveMutationOptions(qc: QueryClient) {
           : old
       );
       void qc.invalidateQueries({ queryKey: keys.languages(org) });
+      // A publish, unpublish or code change moves a registry claim (#487).
+      void qc.invalidateQueries({ queryKey: keys.registry });
     },
   };
 }
@@ -231,3 +243,45 @@ export function applyLanguageDeletionToCache(
 // Exported for unit tests (tests/use-languages-cache.test.ts) so the
 // key-collision rule above is asserted, not just commented.
 export const languageQueryKeys = keys;
+
+// ---------------------------------------------------------------------------
+// Global language registry (worker#487)
+// ---------------------------------------------------------------------------
+
+// The ISO list changes only when the worker regenerates its table, so it is
+// fetched once per session. Loaded only when the picker needs it (~8k rows).
+export function useLanguageCodes(enabled: boolean) {
+  return useQuery({
+    queryKey: keys.codes,
+    queryFn: ({ signal }) => languagesApi.listLanguageCodes(signal),
+    enabled,
+    staleTime: Infinity,
+  });
+}
+
+export function useLanguageRegistry() {
+  return useQuery({
+    queryKey: keys.registry,
+    queryFn: ({ signal }) => languagesApi.getLanguageRegistry(signal),
+  });
+}
+
+export interface LanguageCodeTransfer {
+  key: string;
+  org: string;
+  language: string;
+}
+
+export function useTransferLanguageCode() {
+  const qc = useQueryClient();
+  return useMutation({
+    mutationFn: ({ key, org, language }: LanguageCodeTransfer) =>
+      languagesApi.transferLanguageCode(key, { org, language }),
+    // A transfer publishes one org's copy and unpublishes another's, so every
+    // cached language list and row may be stale.
+    onSettled: () => {
+      void qc.invalidateQueries({ queryKey: keys.registry });
+      void qc.invalidateQueries({ queryKey: ["languages"] });
+    },
+  });
+}

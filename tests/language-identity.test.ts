@@ -1,0 +1,108 @@
+import { describe, expect, it } from "vitest";
+
+import {
+  codeOwnership,
+  registryKeyOf,
+  searchLanguageCodes,
+} from "@/lib/language-identity";
+import type { LanguageRegistryEntry } from "@/types/language";
+
+const entry = (
+  over: Partial<LanguageRegistryEntry>
+): LanguageRegistryEntry => ({
+  key: "arb",
+  org: "jordan",
+  language: "arabic",
+  code: "arb",
+  updatedAt: "2026-12-16T00:00:00Z",
+  ...over,
+});
+
+describe("registryKeyOf", () => {
+  it("joins code and variant", () => {
+    expect(registryKeyOf("arb", undefined)).toBe("arb");
+    expect(registryKeyOf("ind", "dcv")).toBe("ind-dcv");
+    expect(registryKeyOf(undefined, "dcv")).toBeNull();
+  });
+});
+
+describe("codeOwnership (#487)", () => {
+  const arabic = { name: "arabic", code: "arb" };
+
+  it("no code → no-code; registry not loaded → unknown", () => {
+    expect(codeOwnership({ name: "x" }, "acme", [])).toEqual({
+      kind: "no-code",
+    });
+    expect(codeOwnership(arabic, "acme", undefined)).toEqual({
+      kind: "unknown",
+      key: "arb",
+    });
+  });
+
+  it("free, holds, and held elsewhere (other org / same org)", () => {
+    expect(codeOwnership(arabic, "jordan", [])).toEqual({
+      kind: "free",
+      key: "arb",
+    });
+    expect(codeOwnership(arabic, "jordan", [entry({})])).toEqual({
+      kind: "holds",
+      key: "arb",
+    });
+    expect(codeOwnership(arabic, "acme", [entry({})])).toMatchObject({
+      kind: "held-elsewhere",
+      org: "jordan",
+      sameOrg: false,
+    });
+    expect(
+      codeOwnership({ name: "msa", code: "arb" }, "jordan", [entry({})])
+    ).toMatchObject({
+      kind: "held-elsewhere",
+      language: "arabic",
+      sameOrg: true,
+    });
+  });
+
+  it("matches on the variant key, not the bare code", () => {
+    const dcv = { name: "indo", code: "ind", variant: "dcv" as const };
+    expect(
+      codeOwnership(dcv, "acme", [entry({ key: "ind", code: "ind" })])
+    ).toEqual({
+      kind: "free",
+      key: "ind-dcv",
+    });
+  });
+});
+
+describe("searchLanguageCodes", () => {
+  const codes = [
+    { code: "apc", name: "Levantine Arabic" },
+    { code: "arb", name: "Standard Arabic" },
+    { code: "ara", name: "Arabana" },
+    { code: "swh", name: "Swahili (individual language)" },
+  ];
+
+  it("ranks exact code, code prefix, name word, name substring", () => {
+    expect(searchLanguageCodes(codes, "arb").map((c) => c.code)).toEqual([
+      "arb",
+    ]);
+    // "ar" is a code prefix of ara/arb (rank 1) and a word prefix of
+    // "Levantine Arabic" (rank 2), so apc comes last.
+    expect(searchLanguageCodes(codes, "ar").map((c) => c.code)).toEqual([
+      "ara",
+      "arb",
+      "apc",
+    ]);
+    expect(searchLanguageCodes(codes, "arabic").map((c) => c.code)).toEqual([
+      "apc",
+      "arb",
+    ]);
+    expect(searchLanguageCodes(codes, "wahili").map((c) => c.code)).toEqual([
+      "swh",
+    ]);
+  });
+
+  it("caps results and returns the head for an empty query", () => {
+    expect(searchLanguageCodes(codes, "", 2)).toHaveLength(2);
+    expect(searchLanguageCodes(codes, "zzz")).toEqual([]);
+  });
+});

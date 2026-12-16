@@ -1,0 +1,85 @@
+// worker#487 — what the language page says about a language's code and who
+// holds it in the global registry. Pure, so the copy decisions are testable
+// without rendering.
+import type {
+  Language,
+  LanguageRegistryEntry,
+  LanguageVariant,
+} from "@/types/language";
+
+/** The registry key: "arb", or "ind-dcv" with the DCV variant. */
+export function registryKeyOf(
+  code: string | undefined,
+  variant: LanguageVariant | undefined
+): string | null {
+  if (!code) return null;
+  return variant ? `${code}-${variant}` : code;
+}
+
+export type CodeOwnership =
+  /** No code set: the language works for this org only. */
+  | { kind: "no-code" }
+  /** The registry hasn't loaded (or failed); say nothing about ownership. */
+  | { kind: "unknown"; key: string }
+  /** This language holds the key. */
+  | { kind: "holds"; key: string }
+  /** Nobody holds the key; publishing this language would claim it. */
+  | { kind: "free"; key: string }
+  /** Another language (in this org or another) holds the key. */
+  | {
+      kind: "held-elsewhere";
+      key: string;
+      org: string;
+      language: string;
+      sameOrg: boolean;
+    };
+
+export function codeOwnership(
+  language: Pick<Language, "name" | "code" | "variant">,
+  org: string,
+  entries: readonly LanguageRegistryEntry[] | undefined
+): CodeOwnership {
+  const key = registryKeyOf(language.code, language.variant);
+  if (!key) return { kind: "no-code" };
+  if (!entries) return { kind: "unknown", key };
+  const entry = entries.find((e) => e.key === key);
+  if (!entry) return { kind: "free", key };
+  if (entry.org === org && entry.language === language.name) {
+    return { kind: "holds", key };
+  }
+  return {
+    kind: "held-elsewhere",
+    key,
+    org: entry.org,
+    language: entry.language,
+    sameOrg: entry.org === org,
+  };
+}
+
+/**
+ * Codes matching a search, best first: exact code, then code prefix, then
+ * name word-prefix, then name substring. Capped, because the list has ~8k
+ * rows and nobody scrolls past the first screen of a search.
+ */
+export function searchLanguageCodes<T extends { code: string; name: string }>(
+  codes: readonly T[],
+  query: string,
+  limit = 50
+): T[] {
+  const q = query.trim().toLowerCase();
+  if (!q) return codes.slice(0, limit);
+  const rank = (c: T): number => {
+    const name = c.name.toLowerCase();
+    if (c.code === q) return 0;
+    if (c.code.startsWith(q)) return 1;
+    if (name.split(/[\s(),-]+/).some((w) => w.startsWith(q))) return 2;
+    if (name.includes(q)) return 3;
+    return 4;
+  };
+  return codes
+    .map((c) => ({ c, r: rank(c) }))
+    .filter(({ r }) => r < 4)
+    .sort((a, b) => a.r - b.r || a.c.code.localeCompare(b.c.code))
+    .slice(0, limit)
+    .map(({ c }) => c);
+}

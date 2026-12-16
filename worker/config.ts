@@ -171,6 +171,13 @@ interface ResourceShape {
   // answers to.
   overrides?: unknown;
   aliases?: string[];
+  // worker#487 — a language's ISO 639-3 `code` and `variant` ("dcv"). They
+  // decide which global registry key a published language holds, so changing
+  // either is an EDIT: left unmodelled, a publish-only shepherd could recode a
+  // language (and move the org's claim on a code) without edit rights, the
+  // same lesson as `requires_group` above. `null` clears a field upstream.
+  code?: string | null;
+  variant?: string | null;
 }
 
 // Tri-state resource lookup — the single copy of the engine GET +
@@ -322,6 +329,13 @@ function computeRequiredVerbsForPut(
   // by hand, which is an authoring act whatever the stored value happens to be.
   const contentFieldPresent =
     body.overrides !== undefined || body.aliases !== undefined;
+  // worker#487 — compared as "value or null" so an autosave that omits the
+  // fields, or re-asserts the stored value, reads as no change.
+  const identityChanged =
+    (body.code !== undefined &&
+      (body.code ?? null) !== (current?.code ?? null)) ||
+    (body.variant !== undefined &&
+      (body.variant ?? null) !== (current?.variant ?? null));
 
   const verbs: RightsVerb[] = [];
   if (
@@ -330,7 +344,8 @@ function computeRequiredVerbsForPut(
     descChanged ||
     requiresGroupChanged ||
     welcomeChanged ||
-    contentFieldPresent
+    contentFieldPresent ||
+    identityChanged
   ) {
     verbs.push("edit");
   }
@@ -1509,7 +1524,93 @@ export async function handleConfig(
     );
   }
 
+  const registryResponse = await handleLanguageRegistry(
+    request,
+    env,
+    session,
+    pathname
+  );
+  if (registryResponse) return registryResponse;
+
   return errorResponse("Not found", 404);
+}
+
+// ---------------------------------------------------------------------------
+// Global language registry (worker#487)
+// ---------------------------------------------------------------------------
+
+// A registry key: an ISO 639-3 code ("arb"), optionally with the DCV variant
+// ("ind-dcv"). The worker validates the code against its ISO list; this shape
+// check only keeps junk out of the upstream path.
+const REGISTRY_KEY_RE = /^[a-z]{3}(?:-dcv)?$/;
+
+// Org-less routes: the registry is one table shared by every org, like the
+// MCP server pool. Returns null when the path is not one of them.
+//
+// - GET /api/config/language-codes: the ISO list behind the code picker.
+//   Any session, like the languages list.
+// - GET /api/config/language-registry: who holds each code, so the language
+//   page can say "Owned by …" before anyone clicks Publish. Any session; the
+//   409 a publish gets already names the owning org (#487 decision 6).
+//   `?check=true` adds a scan of every org's languages, so it is super-admin
+//   only.
+// - POST /api/config/language-registry/{key}/transfer: moves a code to
+//   another org's language. Super-admin only. The worker cannot tell an org
+//   admin from a super admin (every portal call carries the one admin key),
+//   so this check is the role boundary, as for MCP delete.
+async function handleLanguageRegistry(
+  request: Request,
+  env: Env,
+  session: SessionData,
+  pathname: string
+): Promise<Response | null> {
+  if (pathname === "/api/config/language-codes") {
+    return proxyToEngine(request, env, "/api/v1/admin/language-codes", ["GET"]);
+  }
+
+  if (pathname === "/api/config/language-registry") {
+    const check = new URL(request.url).searchParams.get("check") === "true";
+    if (check && session.isSuperAdmin !== true) {
+      return errorResponse(
+        "The registry check report requires a super admin",
+        403
+      );
+    }
+    return proxyToEngine(
+      request,
+      env,
+      `/api/v1/admin/language-registry${check ? "?check=true" : ""}`,
+      ["GET"]
+    );
+  }
+
+  const transferMatch = pathname.match(
+    /^\/api\/config\/language-registry\/([^/]+)\/transfer$/
+  );
+  if (transferMatch?.[1]) {
+    // Method before role, as for MCP delete: a wrong verb is a 405 for anyone.
+    if (request.method !== "POST") {
+      return errorResponse("Method not allowed", 405);
+    }
+    if (session.isSuperAdmin !== true) {
+      return errorResponse(
+        "Transferring a language code requires a super admin",
+        403
+      );
+    }
+    const key = safeDecode(transferMatch[1]);
+    if (key === null || !REGISTRY_KEY_RE.test(key)) {
+      return errorResponse("Invalid language code", 400);
+    }
+    return proxyToEngine(
+      request,
+      env,
+      `/api/v1/admin/language-registry/${encodeURIComponent(key)}/transfer`,
+      ["POST"]
+    );
+  }
+
+  return null;
 }
 
 // Exported for unit tests in tests/config-authz.test.ts (verb-perms

@@ -1,14 +1,18 @@
 import { afterEach, describe, expect, it, vi } from "vitest";
 
 import {
+  LanguageCodeConflictError,
   LanguageForbiddenError,
   LanguageIsDefaultError,
   deleteLanguage,
   getLanguage,
+  getLanguageRegistry,
   getOrgDefaultLanguage,
+  listLanguageCodes,
   listLanguages,
   putLanguage,
   setOrgDefaultLanguage,
+  transferLanguageCode,
 } from "../src/lib/languages-api";
 
 afterEach(() => {
@@ -560,5 +564,101 @@ describe("languages-api cross-org threading", () => {
       const err = e as LanguageForbiddenError;
       expect(err.operation).toBe("write");
     }
+  });
+});
+
+// worker#487 — global language registry.
+describe("language code conflicts (#487)", () => {
+  it("putLanguage maps the worker's 409 body to LanguageCodeConflictError", async () => {
+    mockFetchOnce(409, {
+      code: "language_code_owned",
+      error: "Standard Arabic (arb) is already published by jordan.",
+      owner_org: "jordan",
+      owner_language: "arabic",
+    });
+    const err = await putLanguage("msa", {
+      document: "# d\n",
+      published: true,
+    }).catch((e: unknown) => e);
+    expect(err).toBeInstanceOf(LanguageCodeConflictError);
+    expect(err).toMatchObject({
+      message: "Standard Arabic (arb) is already published by jordan.",
+      code: "language_code_owned",
+      ownerOrg: "jordan",
+      ownerLanguage: "arabic",
+    });
+  });
+
+  it("a 409 without that body stays a generic save error", async () => {
+    mockFetchOnce(409, "conflict");
+    const err = await putLanguage("msa", { document: "# d\n" }).catch(
+      (e: unknown) => e
+    );
+    expect(err).not.toBeInstanceOf(LanguageCodeConflictError);
+    expect((err as Error).message).toContain("Failed to save language (409)");
+  });
+
+  it("putLanguage sends code and variant, including null to clear", async () => {
+    const spy = vi.spyOn(globalThis, "fetch").mockResolvedValueOnce(
+      new Response(JSON.stringify({ language: { name: "x", document: "" } }), {
+        status: 200,
+      })
+    );
+    await putLanguage("x", { document: "", code: "arb", variant: null });
+    const init = spy.mock.calls[0]![1] as RequestInit;
+    expect(JSON.parse(String(init.body))).toEqual({
+      document: "",
+      code: "arb",
+      variant: null,
+    });
+  });
+});
+
+describe("registry reads and transfer (#487)", () => {
+  it("listLanguageCodes and getLanguageRegistry unwrap their arrays", async () => {
+    mockFetchOnce(200, { codes: [{ code: "arb", name: "Standard Arabic" }] });
+    expect(await listLanguageCodes()).toEqual([
+      { code: "arb", name: "Standard Arabic" },
+    ]);
+    mockFetchOnce(200, { entries: [] });
+    expect(await getLanguageRegistry()).toEqual([]);
+  });
+
+  it("transferLanguageCode posts the target as to_org / to_language", async () => {
+    const spy = vi
+      .spyOn(globalThis, "fetch")
+      .mockResolvedValueOnce(new Response("{}", { status: 200 }));
+    await transferLanguageCode("ind-dcv", { org: "acme", language: "indo" });
+    const [url, init] = spy.mock.calls[0]!;
+    expect(String(url)).toBe("/api/config/language-registry/ind-dcv/transfer");
+    expect((init as RequestInit).method).toBe("POST");
+    expect(JSON.parse(String((init as RequestInit).body))).toEqual({
+      to_org: "acme",
+      to_language: "indo",
+    });
+  });
+
+  it("a failed transfer surfaces the worker's sentence", async () => {
+    mockFetchOnce(409, {
+      code: "transfer_target_changed",
+      error:
+        "The target language was deleted or its code changed during the transfer.",
+    });
+    const conflict = await transferLanguageCode("arb", {
+      org: "a",
+      language: "b",
+    }).catch((e: unknown) => e);
+    expect(conflict).toBeInstanceOf(LanguageCodeConflictError);
+    mockFetchOnce(503, {
+      error:
+        "Transfer stopped at step 'point_registry'. Run it again to finish.",
+    });
+    const stopped = await transferLanguageCode("arb", {
+      org: "a",
+      language: "b",
+    }).catch((e: unknown) => e);
+    expect((stopped as Error).message).toBe(
+      "Transfer failed: Transfer stopped at step 'point_registry'. Run it again to finish."
+    );
   });
 });
