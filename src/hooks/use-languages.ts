@@ -266,6 +266,21 @@ export function useLanguageRegistry() {
   });
 }
 
+// Read a language from the server now, bypassing the cache. Unlike a query's
+// refetch(), this rejects when the read fails, so a caller can tell a fresh
+// row from the stale cached one. The result also lands in the cache.
+export function fetchLanguageNow(
+  qc: QueryClient,
+  name: string,
+  org: string | null
+): Promise<Language> {
+  return qc.fetchQuery({
+    queryKey: keys.language(name, org),
+    queryFn: ({ signal }) => languagesApi.getLanguage(name, signal, org),
+    staleTime: 0,
+  });
+}
+
 export interface LanguageCodeTransfer {
   key: string;
   org: string;

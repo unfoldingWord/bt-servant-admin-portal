@@ -2,6 +2,7 @@ import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { faSpinnerThird } from "@fortawesome/pro-light-svg-icons";
 import { FontAwesomeIcon } from "@fortawesome/react-fontawesome";
 import { Save } from "lucide-react";
+import { useQueryClient } from "@tanstack/react-query";
 import { useBlocker } from "react-router";
 
 import { useAuthStore } from "@/lib/auth-store";
@@ -15,6 +16,7 @@ import {
   isDefaultBlockedDeleteError,
   selectLanguageMutationBanner,
 } from "@/lib/language-error-surface";
+import { publishedAfterTransfer } from "@/lib/language-identity";
 import {
   LanguageCodeConflictError,
   LanguageForbiddenError,
@@ -37,6 +39,7 @@ import {
 import { useUiStore } from "@/lib/ui-store";
 import { useDebounced } from "@/hooks/use-debounced";
 import {
+  fetchLanguageNow,
   useDeleteLanguage,
   useLanguage,
   useLanguages,
@@ -219,8 +222,6 @@ export function LanguagesPage() {
   draftRef.current = draft;
   const lastSyncedDocRef = useRef("");
   lastSyncedDocRef.current = lastSyncedDoc;
-  const lastSyncedPublishedRef = useRef(false);
-  lastSyncedPublishedRef.current = lastSyncedPublished;
   // Reconcile the editor's locals when a successful mutation settles onto a
   // selection whose locals were re-anchored mid-flight ("resync"). Applied
   // SYNCHRONOUSLY in the settle callback — not bounced through the sync effect —
@@ -763,6 +764,7 @@ export function LanguagesPage() {
   // autosave would send `published: false`, unpublish the language and give
   // the code straight back.
   const transferCode = useTransferLanguageCode();
+  const queryClient = useQueryClient();
   const handleTransferCode = useCallback(
     async (key: string) => {
       const homeOrg = contextOrg ?? user?.org;
@@ -776,15 +778,22 @@ export function LanguagesPage() {
         await transferCode.mutateAsync({ key, org: homeOrg, language: name });
         succeeded = true;
       } finally {
-        // Success or failure, take `published` from the server: a transfer
-        // that stopped after its publish step has published this language
-        // even though the request failed. If the re-read fails too, assume
-        // published after a success and keep what we had after a failure.
-        const fresh = await languageQuery.refetch().catch(() => null);
-        const published =
-          fresh?.data?.name === name && fresh.data.published !== undefined
-            ? fresh.data.published
-            : succeeded || lastSyncedPublishedRef.current;
+        // A failed transfer may still have published this language (the
+        // worker stops partway), so re-read the row with fetchQuery, which
+        // rejects on a failed read. refetch() would resolve with the stale
+        // cached row instead. A success needs no re-read.
+        let reread: { ok: true; published: boolean } | { ok: false } = {
+          ok: false,
+        };
+        if (!succeeded) {
+          try {
+            const row = await fetchLanguageNow(queryClient, name, contextOrg);
+            reread = { ok: true, published: row.published === true };
+          } catch {
+            // Leave ok: false; publishedAfterTransfer decides.
+          }
+        }
+        const published = publishedAfterTransfer(succeeded, reread);
         const action = classifyMutationSettle(
           target,
           liveSelectionTarget(),
@@ -805,8 +814,8 @@ export function LanguagesPage() {
     },
     [
       contextOrg,
-      languageQuery,
       lastSyncedLabel,
+      queryClient,
       reconcileAfterReentry,
       selectedLanguage,
       transferCode,
@@ -998,8 +1007,12 @@ export function LanguagesPage() {
         <LanguageCodeBar
           language={languageQuery.data}
           org={(contextOrg ?? user?.org)!}
-          canEdit={
-            canEditSelected && (lastSyncedPublished ? canPublishSelected : true)
+          readOnlyReason={
+            !canEditSelected
+              ? "You don't have edit rights on this language."
+              : lastSyncedPublished && !canPublishSelected
+                ? "Changing a published language's code needs publish rights."
+                : null
           }
           isSuperAdmin={user?.isSuperAdmin === true}
           isSaving={isSaving}

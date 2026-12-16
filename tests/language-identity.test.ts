@@ -2,6 +2,7 @@ import { describe, expect, it } from "vitest";
 
 import {
   codeOwnership,
+  publishedAfterTransfer,
   registryKeyOf,
   searchLanguageCodes,
 } from "@/lib/language-identity";
@@ -104,5 +105,27 @@ describe("searchLanguageCodes", () => {
   it("caps results and returns the head for an empty query", () => {
     expect(searchLanguageCodes(codes, "", 2)).toHaveLength(2);
     expect(searchLanguageCodes(codes, "zzz")).toEqual([]);
+  });
+});
+
+describe("publishedAfterTransfer (#487)", () => {
+  it("a successful transfer means published, whatever a re-read says", () => {
+    expect(publishedAfterTransfer(true, { ok: true, published: false })).toBe(
+      true
+    );
+    expect(publishedAfterTransfer(true, { ok: false })).toBe(true);
+  });
+
+  it("after a failure, a successful re-read decides", () => {
+    expect(publishedAfterTransfer(false, { ok: true, published: true })).toBe(
+      true
+    );
+    expect(publishedAfterTransfer(false, { ok: true, published: false })).toBe(
+      false
+    );
+  });
+
+  it("after a failure with no readable row, assume published (never unpublish by guess)", () => {
+    expect(publishedAfterTransfer(false, { ok: false })).toBe(true);
   });
 });

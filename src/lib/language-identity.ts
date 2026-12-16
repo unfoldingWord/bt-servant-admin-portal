@@ -83,3 +83,24 @@ export function searchLanguageCodes<T extends { code: string; name: string }>(
     .slice(0, limit)
     .map(({ c }) => c);
 }
+
+/**
+ * The `published` flag the page should assume after a code transfer to the
+ * selected language, before its next save.
+ *
+ * - The transfer succeeded: the worker's 200 means this language is published
+ *   and owns the code, so true. A re-read could only be older than that.
+ * - It failed: the worker may have stopped after publishing this language, so
+ *   the request's failure says nothing either way. Use a re-read that actually
+ *   succeeded. If that read failed too, assume published: an autosave that
+ *   wrongly says "published" gets a 409 naming the owner and changes nothing,
+ *   while one that wrongly says "unpublished" would unpublish the language and
+ *   give the code back.
+ */
+export function publishedAfterTransfer(
+  succeeded: boolean,
+  reread: { ok: true; published: boolean } | { ok: false }
+): boolean {
+  if (succeeded) return true;
+  return reread.ok ? reread.published : true;
+}

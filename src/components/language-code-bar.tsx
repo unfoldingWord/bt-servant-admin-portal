@@ -42,7 +42,8 @@ interface LanguageCodeBarProps {
   language: Language;
   /** The org whose language this is (the context org, or the user's own). */
   org: string;
-  canEdit: boolean;
+  /** Why the code and variant are read-only for this user, or null. */
+  readOnlyReason: string | null;
   isSuperAdmin: boolean;
   isSaving: boolean;
   /** Saves the code and variant; rejects with the worker's message. */
@@ -58,7 +59,7 @@ const errorText = (e: unknown) =>
 export function LanguageCodeBar({
   language,
   org,
-  canEdit,
+  readOnlyReason,
   isSuperAdmin,
   isSaving,
   onChangeIdentity,
@@ -66,6 +67,7 @@ export function LanguageCodeBar({
   isTransferring,
 }: LanguageCodeBarProps) {
   const registry = useLanguageRegistry();
+  const canEdit = readOnlyReason === null;
   const [pickerOpen, setPickerOpen] = useState(false);
   const [variantError, setVariantError] = useState<string | null>(null);
   // The owner the open transfer dialog is about, captured when it opened.
@@ -92,9 +94,7 @@ export function LanguageCodeBar({
           className="h-7 font-mono tracking-wide"
           onClick={() => setPickerOpen(true)}
           disabled={!canEdit || isSaving}
-          title={
-            canEdit ? undefined : "You don't have edit rights on this language."
-          }
+          title={readOnlyReason ?? undefined}
         >
           {language.code ?? "Set code"}
         </Button>
