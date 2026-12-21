@@ -114,6 +114,14 @@ export function publishedAfterTransfer(
  * the page knew before the transfer, so landing after it would unpublish the
  * target and free the code it just took.
  */
+/** A transfer refused before it started (nothing ran), with the reason. */
+export class TransferBlockedError extends Error {
+  constructor(message: string) {
+    super(message);
+    this.name = "TransferBlockedError";
+  }
+}
+
 export function transferBlockedReason(state: {
   transferInFlight: boolean;
   mutationsInFlight: number;

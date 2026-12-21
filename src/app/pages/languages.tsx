@@ -2,7 +2,7 @@ import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { faSpinnerThird } from "@fortawesome/pro-light-svg-icons";
 import { FontAwesomeIcon } from "@fortawesome/react-fontawesome";
 import { Save } from "lucide-react";
-import { useQueryClient } from "@tanstack/react-query";
+import { useIsMutating, useQueryClient } from "@tanstack/react-query";
 import { useBlocker } from "react-router";
 
 import { useAuthStore } from "@/lib/auth-store";
@@ -17,7 +17,7 @@ import {
   selectLanguageMutationBanner,
 } from "@/lib/language-error-surface";
 import {
-  publishedAfterTransfer,
+  TransferBlockedError,
   transferBlockedReason,
 } from "@/lib/language-identity";
 import {
@@ -42,8 +42,9 @@ import {
 import { useUiStore } from "@/lib/ui-store";
 import { useDebounced } from "@/hooks/use-debounced";
 import {
-  fetchLanguageNow,
-  pinCachedPublished,
+  TRANSFER_MUTATION_KEY,
+  isTransferOf,
+  languageQueryKeys,
   useDeleteLanguage,
   useLanguage,
   useLanguages,
@@ -53,6 +54,7 @@ import {
   useTransferLanguageCode,
 } from "@/hooks/use-languages";
 import { useLanguageScaffold } from "@/hooks/use-language-scaffold";
+import type { Language } from "@/types/language";
 import type { MarkdownHeading } from "@/types/markdown";
 import {
   AlertDialog,
@@ -292,13 +294,22 @@ export function LanguagesPage() {
   }, [selectedLanguage, languageQuery.data]);
 
   const isDirty = draft !== lastSyncedDoc;
-  // #487 — true from the moment a code transfer starts until the page has
-  // re-read the language afterwards. The worker publishes the target partway
-  // through a transfer, so until we know the outcome every PUT from this page
-  // (autosave, Save, Publish, a code change) would carry a stale `published`
-  // and could unpublish the target. Every save path waits on `isSaving`.
-  const [transferBusy, setTransferBusy] = useState(false);
-  const isSaving = saveLanguage.isPending || transferBusy;
+  // #487 — true while a code transfer to the selected language is pending,
+  // whichever page instance started it (the mutation cache is global, so a
+  // page reopened mid-transfer sees it too; bench round 4, Frank). The worker
+  // publishes the target partway through a transfer, so until the outcome is
+  // known every PUT from this page (autosave, Save, Publish, a code change)
+  // would carry a stale `published` and could unpublish the target. Every
+  // save path waits on `isSaving`. The mutation stays pending until its own
+  // handlers have re-read the row and pinned the cache.
+  const queryClient = useQueryClient();
+  const transferPending =
+    useIsMutating({
+      mutationKey: TRANSFER_MUTATION_KEY,
+      predicate: (m) =>
+        isTransferOf(m.state.variables, selectedLanguage, contextOrg),
+    }) > 0;
+  const isSaving = saveLanguage.isPending || transferPending;
   const hasSelection = selectedLanguage !== null && languageQuery.data;
   // Local editor state is synced to the CURRENT selection. Gate Publish/Unpublish
   // on this, not on `languageQuery.data?.name === selectedLanguage`: a cache HIT
@@ -763,14 +774,13 @@ export function LanguagesPage() {
   );
 
   // #487 — super admin: move a language code to the selected language. The
-  // worker publishes this language as part of the transfer, so the published
-  // flag we know the server holds must move to true here. Otherwise the next
-  // autosave would send `published: false`, unpublish the language and give
-  // the code straight back.
+  // transfer mutation's own handlers decide `published` afterwards and pin it
+  // in the cache; the effect below copies it into this page's mirror when the
+  // transfer settles. Otherwise the next autosave would send
+  // `published: false`, unpublish the language and give the code back.
   const transferCode = useTransferLanguageCode();
-  const queryClient = useQueryClient();
   // Synchronous: set before the first await, so a second confirm in the same
-  // frame sees it even though `transferBusy` hasn't rendered yet.
+  // frame is refused even before the pending state has rendered.
   const transferInFlightRef = useRef(false);
   const handleTransferCode = useCallback(
     async (key: string) => {
@@ -779,76 +789,46 @@ export function LanguagesPage() {
       // An autosave that started while the dialog was open carries
       // `published: false`; landing after the transfer it would unpublish
       // this language and free the code. Read the mutation cache, not
-      // render state, so a save that began this frame counts.
+      // render state, so a save that began this frame counts, and so a
+      // transfer started by an earlier mount of this page counts too.
       const blocked = transferBlockedReason({
-        transferInFlight: transferInFlightRef.current,
+        transferInFlight:
+          transferInFlightRef.current ||
+          queryClient.isMutating({ mutationKey: TRANSFER_MUTATION_KEY }) > 0,
         mutationsInFlight: queryClient.isMutating(),
       });
-      if (blocked) throw new Error(blocked);
+      if (blocked) throw new TransferBlockedError(blocked);
       transferInFlightRef.current = true;
-      const name = selectedLanguage;
-      const target: SelectionTarget = { org: contextOrg, language: name };
-      const targetGen = syncGenRef.current;
-      setTransferBusy(true);
-      let succeeded = false;
       try {
-        await transferCode.mutateAsync({ key, org: homeOrg, language: name });
-        succeeded = true;
+        await transferCode.mutateAsync({
+          key,
+          org: homeOrg,
+          language: selectedLanguage,
+          cacheOrg: contextOrg,
+        });
       } finally {
-        // A failed transfer may still have published this language (the
-        // worker stops partway), so re-read the row with fetchQuery, which
-        // rejects on a failed read. refetch() would resolve with the stale
-        // cached row instead. A success needs no re-read.
-        let reread: { ok: true; published: boolean } | { ok: false } = {
-          ok: false,
-        };
-        if (!succeeded) {
-          try {
-            const row = await fetchLanguageNow(queryClient, name, contextOrg);
-            reread = { ok: true, published: row.published === true };
-          } catch {
-            // Leave ok: false; publishedAfterTransfer decides.
-          }
-        }
-        const published = publishedAfterTransfer(succeeded, reread);
-        // Make the cached row agree before saves are unblocked, so leaving
-        // and reopening this language can't reload a pre-transfer
-        // `published: false` from the cache.
-        await pinCachedPublished(
-          queryClient,
-          name,
-          contextOrg,
-          published
-        ).catch(() => {});
-        const action = classifyMutationSettle(
-          target,
-          liveSelectionTarget(),
-          targetGen,
-          syncGenRef.current
-        );
-        if (action === "resync") {
-          reconcileAfterReentry({
-            document: lastSyncedDocRef.current,
-            published,
-            label: lastSyncedLabel,
-          });
-        } else if (action === "apply") {
-          setLastSyncedPublished(published);
-        }
-        setTransferBusy(false);
         transferInFlightRef.current = false;
       }
     },
-    [
-      contextOrg,
-      lastSyncedLabel,
-      queryClient,
-      reconcileAfterReentry,
-      selectedLanguage,
-      transferCode,
-      user?.org,
-    ]
+    [contextOrg, queryClient, selectedLanguage, transferCode, user?.org]
   );
+
+  // #487 — when a transfer to the selected language settles, take
+  // `published` from the cache its handlers just pinned. The page's mirror
+  // is otherwise only loaded on a selection change, so without this a page
+  // that was open (or reopened) during the transfer would keep the
+  // pre-transfer value and its next save would unpublish the language.
+  const transferWasPendingRef = useRef(false);
+  useEffect(() => {
+    const was = transferWasPendingRef.current;
+    transferWasPendingRef.current = transferPending;
+    if (!was || transferPending) return;
+    if (!selectedLanguage || syncedName !== selectedLanguage) return;
+    const row = queryClient.getQueryData<Language>(
+      languageQueryKeys.language(selectedLanguage, contextOrg)
+    );
+    if (row) setLastSyncedPublished(row.published === true);
+  }, [contextOrg, queryClient, selectedLanguage, syncedName, transferPending]);
 
   // #286 — set (`name`) or clear (`null`) the org default. mutateAsync so
   // the selector's clear-confirmation dialog can await it and render its
@@ -1045,7 +1025,7 @@ export function LanguagesPage() {
           isSaving={isSaving}
           onChangeIdentity={handleChangeIdentity}
           onTransfer={handleTransferCode}
-          isTransferring={transferBusy}
+          isTransferring={transferPending}
         />
       )}
 

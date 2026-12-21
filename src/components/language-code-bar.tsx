@@ -7,6 +7,7 @@ import { ArrowRightLeft, CircleAlert, CircleCheck } from "lucide-react";
 
 import type { Language, LanguageVariant } from "@/types/language";
 import {
+  TransferBlockedError,
   codeOwnership,
   searchLanguageCodes,
   type CodeOwnership,
@@ -276,13 +277,19 @@ function TransferDialog({
   onClose: () => void;
 }) {
   const [error, setError] = useState<string | null>(null);
+  // Whether the last attempt actually ran (a refusal like "wait for the save"
+  // didn't, so the button shouldn't say "again").
+  const [ran, setRan] = useState(false);
   const name = language.label || language.name;
 
   const confirm = () => {
     setError(null);
     onTransfer(ask.key)
       .then(onClose)
-      .catch((e: unknown) => setError(errorText(e)));
+      .catch((e: unknown) => {
+        setRan(!(e instanceof TransferBlockedError));
+        setError(errorText(e));
+      });
   };
 
   return (
@@ -312,7 +319,8 @@ function TransferDialog({
                 Use this if a transfer of {ask.key} to &ldquo;{name}&rdquo;
                 stopped partway. It makes sure &ldquo;{name}&rdquo; is published
                 and turns any other copy still holding {ask.key} into a draft.
-                If the transfer already finished, nothing changes.
+                If the transfer already finished, this only saves the registry
+                entry again; no language changes.
               </>
             )}
           </AlertDialogDescription>
@@ -333,7 +341,7 @@ function TransferDialog({
           <Button onClick={confirm} disabled={isTransferring || isSaving}>
             {isTransferring
               ? "Transferring…"
-              : error
+              : error && ran
                 ? "Run transfer again"
                 : ask.from
                   ? "Transfer"
