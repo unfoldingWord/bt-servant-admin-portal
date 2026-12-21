@@ -114,6 +114,28 @@ export function publishedAfterTransfer(
  * the page knew before the transfer, so landing after it would unpublish the
  * target and free the code it just took.
  */
+/**
+ * The `published` value a Languages page should hold once a transfer settles,
+ * or null to leave it alone. Called during render when the transfer's pending
+ * state changes, so the corrected value is in place before any effect (the
+ * autosave above all) runs in that commit (bench round 5, Frank and George).
+ * Only acts on a falling edge, for the language the page has loaded, and only
+ * from the cached row the transfer's handlers pinned.
+ */
+export function publishedOnTransferSettle(s: {
+  wasPending: boolean;
+  pending: boolean;
+  selected: string | null;
+  synced: string | null;
+  cachedPublished: boolean | undefined;
+  current: boolean;
+}): boolean | null {
+  if (!s.wasPending || s.pending) return null;
+  if (s.selected === null || s.synced !== s.selected) return null;
+  if (s.cachedPublished === undefined) return null;
+  return s.cachedPublished === s.current ? null : s.cachedPublished;
+}
+
 /** A transfer refused before it started (nothing ran), with the reason. */
 export class TransferBlockedError extends Error {
   constructor(message: string) {

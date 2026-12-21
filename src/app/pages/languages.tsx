@@ -18,6 +18,7 @@ import {
 } from "@/lib/language-error-surface";
 import {
   TransferBlockedError,
+  publishedOnTransferSettle,
   transferBlockedReason,
 } from "@/lib/language-identity";
 import {
@@ -310,6 +311,31 @@ export function LanguagesPage() {
         isTransferOf(m.state.variables, selectedLanguage, contextOrg),
     }) > 0;
   const isSaving = saveLanguage.isPending || transferPending;
+  // When a transfer to the selected language settles, take `published` from
+  // the cache its handlers pinned. This runs during render, not in an effect:
+  // React re-renders before committing, so no effect (the autosave above all)
+  // ever sees `isSaving` false with the pre-transfer value. An effect here
+  // ran after the autosave in the same commit, and a draft whose debounce
+  // had already elapsed was PUT with `published: false` (bench round 5).
+  // The page's mirror is otherwise only loaded on a selection change.
+  const [prevTransferPending, setPrevTransferPending] =
+    useState(transferPending);
+  if (prevTransferPending !== transferPending) {
+    setPrevTransferPending(transferPending);
+    const next = publishedOnTransferSettle({
+      wasPending: prevTransferPending,
+      pending: transferPending,
+      selected: selectedLanguage,
+      synced: syncedName,
+      cachedPublished: selectedLanguage
+        ? queryClient.getQueryData<Language>(
+            languageQueryKeys.language(selectedLanguage, contextOrg)
+          )?.published
+        : undefined,
+      current: lastSyncedPublished,
+    });
+    if (next !== null) setLastSyncedPublished(next);
+  }
   const hasSelection = selectedLanguage !== null && languageQuery.data;
   // Local editor state is synced to the CURRENT selection. Gate Publish/Unpublish
   // on this, not on `languageQuery.data?.name === selectedLanguage`: a cache HIT
@@ -812,23 +838,6 @@ export function LanguagesPage() {
     },
     [contextOrg, queryClient, selectedLanguage, transferCode, user?.org]
   );
-
-  // #487 — when a transfer to the selected language settles, take
-  // `published` from the cache its handlers just pinned. The page's mirror
-  // is otherwise only loaded on a selection change, so without this a page
-  // that was open (or reopened) during the transfer would keep the
-  // pre-transfer value and its next save would unpublish the language.
-  const transferWasPendingRef = useRef(false);
-  useEffect(() => {
-    const was = transferWasPendingRef.current;
-    transferWasPendingRef.current = transferPending;
-    if (!was || transferPending) return;
-    if (!selectedLanguage || syncedName !== selectedLanguage) return;
-    const row = queryClient.getQueryData<Language>(
-      languageQueryKeys.language(selectedLanguage, contextOrg)
-    );
-    if (row) setLastSyncedPublished(row.published === true);
-  }, [contextOrg, queryClient, selectedLanguage, syncedName, transferPending]);
 
   // #286 — set (`name`) or clear (`null`) the org default. mutateAsync so
   // the selector's clear-confirmation dialog can await it and render its

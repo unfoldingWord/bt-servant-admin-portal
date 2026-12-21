@@ -303,8 +303,14 @@ export async function pinCachedPublished(
   org: string | null,
   published: boolean
 ): Promise<void> {
-  await qc.cancelQueries({ queryKey: keys.language(name, org), exact: true });
-  await qc.cancelQueries({ queryKey: keys.languages(org), exact: true });
+  // A failed cancel must not skip the write: the page takes `published` from
+  // this row when the transfer settles (bench round 5, George low).
+  await qc
+    .cancelQueries({ queryKey: keys.language(name, org), exact: true })
+    .catch(() => {});
+  await qc
+    .cancelQueries({ queryKey: keys.languages(org), exact: true })
+    .catch(() => {});
   qc.setQueryData<Language>(keys.language(name, org), (old) =>
     old ? { ...old, published } : old
   );

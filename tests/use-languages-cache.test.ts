@@ -416,13 +416,23 @@ describe("transfer mutation reconciles the cache before it stops pending (#487)"
     vi.spyOn(globalThis, "fetch").mockImplementation(
       () => new Promise<Response>((res) => (answer = res))
     );
+    // What the row says at the moment the mutation stops being pending: the
+    // moment a page re-enables its saves.
+    let rowWhenSettled: boolean | undefined | "never" = "never";
+    const unsub = qc.getMutationCache().subscribe((e) => {
+      const status = e.mutation?.state.status;
+      if (e.type === "updated" && (status === "success" || status === "error"))
+        rowWhenSettled = qc.getQueryData<Language>(target)?.published;
+    });
     const done = run(qc);
     await Promise.resolve();
     expect(pendingFor(qc)).toBe(1);
     answer(new Response(JSON.stringify({ key: "arb" }), { status: 200 }));
     await done;
     expect(pendingFor(qc)).toBe(0);
+    expect(rowWhenSettled).toBe(true);
     expect(qc.getQueryData<Language>(target)?.published).toBe(true);
+    unsub();
     unwatch();
   });
 
@@ -473,6 +483,20 @@ describe("transfer mutation reconciles the cache before it stops pending (#487)"
 // reopening the language reloads the pre-transfer `published: false`, and the
 // next save unpublishes it and frees the code.
 describe("pinCachedPublished (#487)", () => {
+  it("still writes the row when a cancel rejects", async () => {
+    const qc = makeClient();
+    const key = languageQueryKeys.language("msa", null);
+    qc.setQueryData<Language>(key, {
+      name: "msa",
+      document: "",
+      published: false,
+    });
+    vi.spyOn(qc, "cancelQueries").mockRejectedValue(new Error("boom"));
+    await pinCachedPublished(qc, "msa", null, true);
+    expect(qc.getQueryData<Language>(key)?.published).toBe(true);
+    vi.restoreAllMocks();
+  });
+
   const row: Language = { name: "msa", document: "# d", published: false };
 
   it("writes the decided flag into the detail row and the list row", async () => {

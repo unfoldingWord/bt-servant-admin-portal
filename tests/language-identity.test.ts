@@ -3,6 +3,7 @@ import { describe, expect, it } from "vitest";
 import {
   codeOwnership,
   publishedAfterTransfer,
+  publishedOnTransferSettle,
   registryKeyOf,
   searchLanguageCodes,
   transferBlockedReason,
@@ -148,5 +149,43 @@ describe("transferBlockedReason (bench round 1)", () => {
     expect(
       transferBlockedReason({ transferInFlight: false, mutationsInFlight: 0 })
     ).toBeNull();
+  });
+});
+
+describe("publishedOnTransferSettle (#487 bench round 5)", () => {
+  const base = {
+    wasPending: true,
+    pending: false,
+    selected: "msa",
+    synced: "msa",
+    cachedPublished: true as boolean | undefined,
+    current: false,
+  };
+  it("adopts the pinned value on the falling edge", () => {
+    expect(publishedOnTransferSettle(base)).toBe(true);
+    expect(
+      publishedOnTransferSettle({
+        ...base,
+        cachedPublished: false,
+        current: true,
+      })
+    ).toBe(false);
+  });
+  it("does nothing unless the transfer just settled", () => {
+    expect(
+      publishedOnTransferSettle({ ...base, wasPending: false })
+    ).toBeNull();
+    expect(publishedOnTransferSettle({ ...base, pending: true })).toBeNull();
+  });
+  it("does nothing for a language the page hasn't loaded", () => {
+    expect(publishedOnTransferSettle({ ...base, synced: "other" })).toBeNull();
+    expect(publishedOnTransferSettle({ ...base, synced: null })).toBeNull();
+    expect(publishedOnTransferSettle({ ...base, selected: null })).toBeNull();
+  });
+  it("does nothing without a cached row, or when it already agrees", () => {
+    expect(
+      publishedOnTransferSettle({ ...base, cachedPublished: undefined })
+    ).toBeNull();
+    expect(publishedOnTransferSettle({ ...base, current: true })).toBeNull();
   });
 });
