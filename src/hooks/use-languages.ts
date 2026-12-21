@@ -360,6 +360,25 @@ export function isTransferOf(
   );
 }
 
+// The [name, cacheOrg] of each language detail row a page is watching, other
+// than the transfer's target.
+function activeOtherLanguageRows(
+  qc: QueryClient,
+  v: LanguageCodeTransfer
+): [string, string | null][] {
+  const rows: [string, string | null][] = [];
+  for (const q of qc
+    .getQueryCache()
+    .findAll({ queryKey: ["languages"], type: "active" })) {
+    const [, name, org] = q.queryKey;
+    if (q.queryKey.length !== 3 || typeof name !== "string") continue;
+    if (org !== null && typeof org !== "string") continue;
+    if (name === v.language && org === v.cacheOrg) continue;
+    rows.push([name, org]);
+  }
+  return rows;
+}
+
 // Everything that must happen after a transfer happens here, in the
 // mutation's own handlers, not in the page that started it (bench round 4,
 // Frank): the page can be left and reopened while a transfer runs, and a
@@ -398,6 +417,18 @@ export function transferLanguageCodeMutationOptions(qc: QueryClient) {
       const published = publishedAfterTransfer(!error, reread);
       await pinCachedPublished(qc, v.language, v.cacheOrg, published).catch(
         () => {}
+      );
+      // Re-read every other row a page is showing, before the mutation stops
+      // pending. The former owner can be open (left through "Leave anyway",
+      // then selected mid-transfer) with the pre-transfer `published: true`;
+      // the worker has made it a draft. Pages take `published` from the cache
+      // when a transfer settles, so this read must land first, or the former
+      // owner's next save asks to publish and gets a 409 (bench round 5, Frank).
+      // A failed read leaves the old row: saves 409 until a reload, nothing lost.
+      await Promise.all(
+        activeOtherLanguageRows(qc, v).map(([name, org]) =>
+          fetchLanguageNow(qc, name, org).catch(() => {})
+        )
       );
       void qc.invalidateQueries({ queryKey: ["languages"] });
     },

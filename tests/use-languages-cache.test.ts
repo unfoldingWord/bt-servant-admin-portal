@@ -469,6 +469,44 @@ describe("transfer mutation reconciles the cache before it stops pending (#487)"
     unwatch();
   });
 
+  // Bench round 5 (Frank): the former owner opened mid-transfer is an ACTIVE
+  // row, so eviction keeps it. Its page adopts `published` from the cache
+  // when the transfer settles, so the row must already be re-read by then.
+  it("success: an open former owner's row is re-read before it stops pending", async () => {
+    const qc = makeClient();
+    const unwatchTarget = watch(qc, target, stale);
+    const formerOwner = languageQueryKeys.language("arabic", "jordan");
+    const owner: Language = {
+      name: "arabic",
+      document: "# local",
+      published: true,
+      code: "arb",
+    };
+    const unwatchOwner = watch(qc, formerOwner, owner);
+    const fetchSpy = mockServer(
+      () => new Response(JSON.stringify({ key: "arb" }), { status: 200 }),
+      () => new Response(JSON.stringify({ ...owner, published: false }))
+    );
+    let ownerWhenSettled: boolean | undefined | "never" = "never";
+    const unsub = qc.getMutationCache().subscribe((e) => {
+      const status = e.mutation?.state.status;
+      if (e.type === "updated" && (status === "success" || status === "error"))
+        ownerWhenSettled = qc.getQueryData<Language>(formerOwner)?.published;
+    });
+    await run(qc);
+    expect(ownerWhenSettled).toBe(false);
+    // The target is pinned, not re-read, on success.
+    expect(qc.getQueryData<Language>(target)?.published).toBe(true);
+    const gets = fetchSpy.mock.calls.filter(
+      ([, init]) => (init?.method ?? "GET") === "GET"
+    );
+    expect(gets.length).toBeGreaterThan(0);
+    expect(gets.every(([url]) => /\/arabic\b/.test(String(url)))).toBe(true);
+    unsub();
+    unwatchOwner();
+    unwatchTarget();
+  });
+
   it("isTransferOf matches only the same language and cache org", () => {
     expect(isTransferOf(vars, "msa", null)).toBe(true);
     expect(isTransferOf(vars, "msa", "acme")).toBe(false);

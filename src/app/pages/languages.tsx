@@ -316,21 +316,27 @@ export function LanguagesPage() {
   const transferPending = pendingTransfers.some((v) =>
     isTransferOf(v, selectedLanguage, contextOrg)
   );
-  const isSaving = saveLanguage.isPending || transferPending;
-  // When a transfer to the selected language settles, take `published` from
-  // the cache its handlers pinned. This runs during render, not in an effect:
+  // Saves wait on ANY pending transfer, not only one to this language: the
+  // former owner can be open too, and the worker changes its `published`
+  // as well (bench round 5, Frank). The transfer's handlers re-read every
+  // open row before it stops pending.
+  const anyTransferPending = pendingTransfers.length > 0;
+  const isSaving = saveLanguage.isPending || anyTransferPending;
+  // When a transfer settles, take the selected language's `published` from
+  // the cache the transfer's handlers pinned (the target) or re-read (any
+  // other open row). This runs during render, not in an effect:
   // React re-renders before committing, so no effect (the autosave above all)
   // ever sees `isSaving` false with the pre-transfer value. An effect here
   // ran after the autosave in the same commit, and a draft whose debounce
   // had already elapsed was PUT with `published: false` (bench round 5).
   // The page's mirror is otherwise only loaded on a selection change.
   const [prevTransferPending, setPrevTransferPending] =
-    useState(transferPending);
-  if (prevTransferPending !== transferPending) {
-    setPrevTransferPending(transferPending);
+    useState(anyTransferPending);
+  if (prevTransferPending !== anyTransferPending) {
+    setPrevTransferPending(anyTransferPending);
     const next = publishedOnTransferSettle({
       wasPending: prevTransferPending,
-      pending: transferPending,
+      pending: anyTransferPending,
       selected: selectedLanguage,
       synced: syncedName,
       cachedPublished: selectedLanguage
