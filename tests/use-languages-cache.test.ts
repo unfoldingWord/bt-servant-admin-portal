@@ -8,6 +8,7 @@ import {
   languageQueryKeys,
   languageSaveMutationOptions,
   orgDefaultMutationOptions,
+  pinCachedPublished,
   transferLanguageCodeMutationOptions,
 } from "../src/hooks/use-languages";
 import type {
@@ -346,5 +347,64 @@ describe("transferLanguageCodeMutationOptions — stale rows after a transfer", 
     expect(qc.getQueryData(formerOwner)).toBeUndefined();
     // The registry is refreshed, not dropped.
     expect(qc.getQueryData(languageQueryKeys.registry)).toEqual([]);
+  });
+});
+
+// #487 bench round 2 (Frank): after a successful transfer the target's cached
+// row must say published before saves are unblocked. Otherwise leaving and
+// reopening the language reloads the pre-transfer `published: false`, and the
+// next save unpublishes it and frees the code.
+describe("pinCachedPublished (#487)", () => {
+  const row: Language = { name: "msa", document: "# d", published: false };
+
+  it("writes the decided flag into the detail row and the list row", async () => {
+    const qc = makeClient();
+    qc.setQueryData(languageQueryKeys.language("msa", "acme"), row);
+    qc.setQueryData<OrgLanguages>(languageQueryKeys.languages("acme"), {
+      languages: [row, { name: "other", document: "", published: false }],
+    });
+    await pinCachedPublished(qc, "msa", "acme", true);
+    expect(
+      qc.getQueryData(languageQueryKeys.language("msa", "acme"))
+    ).toMatchObject({
+      published: true,
+      document: "# d",
+    });
+    const list = qc.getQueryData<OrgLanguages>(
+      languageQueryKeys.languages("acme")
+    );
+    expect(list?.languages.map((l) => l.published)).toEqual([true, false]);
+  });
+
+  it("a read started before the transfer can't land afterwards and put false back", async () => {
+    const qc = makeClient();
+    qc.setQueryData(languageQueryKeys.language("msa", "acme"), row);
+    // A slow pre-transfer read that would answer `published: false`.
+    let release: (r: Language) => void = () => {};
+    const stale = qc
+      .fetchQuery({
+        queryKey: languageQueryKeys.language("msa", "acme"),
+        queryFn: () => new Promise<Language>((res) => (release = res)),
+        staleTime: 0,
+      })
+      .catch(() => null);
+    // Keep the follow-up invalidation from fetching (no observer, no queryFn).
+    await pinCachedPublished(qc, "msa", "acme", true);
+    release({ ...row, published: false });
+    await stale;
+    expect(
+      qc.getQueryData<Language>(languageQueryKeys.language("msa", "acme"))
+        ?.published
+    ).toBe(true);
+  });
+
+  it("leaves other orgs' caches alone", async () => {
+    const qc = makeClient();
+    qc.setQueryData(languageQueryKeys.language("msa", "beta"), row);
+    await pinCachedPublished(qc, "msa", "acme", true);
+    expect(
+      qc.getQueryData<Language>(languageQueryKeys.language("msa", "beta"))
+        ?.published
+    ).toBe(false);
   });
 });

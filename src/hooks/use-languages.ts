@@ -305,6 +305,44 @@ export function transferLanguageCodeMutationOptions(qc: QueryClient) {
   };
 }
 
+// After a transfer, make the cached row for the target agree with the
+// `published` the page decided, before the page stops blocking saves (bench
+// round 2, Frank). The page re-reads its local state from this cache when the
+// language is opened again; if a slow or failed refetch left the pre-transfer
+// `published: false` there, leaving and reopening the language would reload
+// it, and the next save would unpublish it and free the code.
+//
+// Order matters: cancel first, so a read that started before the transfer
+// can't land afterwards and put the old value back; then write; then start a
+// fresh read, whose answer comes from after the transfer.
+export async function pinCachedPublished(
+  qc: QueryClient,
+  name: string,
+  org: string | null,
+  published: boolean
+): Promise<void> {
+  await qc.cancelQueries({ queryKey: keys.language(name, org), exact: true });
+  await qc.cancelQueries({ queryKey: keys.languages(org), exact: true });
+  qc.setQueryData<Language>(keys.language(name, org), (old) =>
+    old ? { ...old, published } : old
+  );
+  qc.setQueryData<OrgLanguages>(keys.languages(org), (old) =>
+    old
+      ? {
+          ...old,
+          languages: old.languages.map((l) =>
+            l.name === name ? { ...l, published } : l
+          ),
+        }
+      : old
+  );
+  void qc.invalidateQueries({
+    queryKey: keys.language(name, org),
+    exact: true,
+  });
+  void qc.invalidateQueries({ queryKey: keys.languages(org), exact: true });
+}
+
 export function useTransferLanguageCode() {
   const qc = useQueryClient();
   return useMutation(transferLanguageCodeMutationOptions(qc));

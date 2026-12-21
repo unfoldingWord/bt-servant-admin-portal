@@ -43,6 +43,7 @@ import { useUiStore } from "@/lib/ui-store";
 import { useDebounced } from "@/hooks/use-debounced";
 import {
   fetchLanguageNow,
+  pinCachedPublished,
   useDeleteLanguage,
   useLanguage,
   useLanguages,
@@ -810,6 +811,15 @@ export function LanguagesPage() {
           }
         }
         const published = publishedAfterTransfer(succeeded, reread);
+        // Make the cached row agree before saves are unblocked, so leaving
+        // and reopening this language can't reload a pre-transfer
+        // `published: false` from the cache.
+        await pinCachedPublished(
+          queryClient,
+          name,
+          contextOrg,
+          published
+        ).catch(() => {});
         const action = classifyMutationSettle(
           target,
           liveSelectionTarget(),
