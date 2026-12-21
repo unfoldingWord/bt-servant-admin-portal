@@ -4,6 +4,7 @@ import { afterEach, describe, expect, it, vi } from "vitest";
 import {
   applyLanguageDeletionToCache,
   applyOrgDefaultToCache,
+  ReadTimeoutError,
   TRANSFER_MUTATION_KEY,
   fetchLanguageNow,
   isTransferOf,
@@ -629,5 +630,112 @@ describe("fetchLanguageNow (#487)", () => {
       new Response("down", { status: 503 })
     );
     await expect(fetchLanguageNow(qc, "msa", "acme")).rejects.toThrow();
+  });
+});
+
+// #372: a post-transfer re-read that fails or never returns.
+describe("post-transfer re-reads that fail or hang (#372)", () => {
+  const vars = { key: "arb", org: "acme", language: "msa", cacheOrg: null };
+  const target = languageQueryKeys.language("msa", null);
+  const owner = languageQueryKeys.language("arabic", "jordan");
+  const ownerRow: Language = {
+    name: "arabic",
+    document: "# local",
+    published: true,
+    code: "arb",
+  };
+  const ok = () =>
+    new Response(JSON.stringify({ key: "arb" }), { status: 200 });
+  const fail = () =>
+    new Response(JSON.stringify({ error: "stopped" }), { status: 503 });
+  const down = () => new Response("down", { status: 503 });
+  const run = (qc: QueryClient, timeoutMs = 50) =>
+    qc
+      .getMutationCache()
+      .build(qc, transferLanguageCodeMutationOptions(qc, timeoutMs))
+      .execute(vars)
+      .catch(() => null);
+
+  it("success + failed re-read: the former owner is pinned unpublished", async () => {
+    const qc = makeClient();
+    const unwatch = watch(qc, owner, ownerRow);
+    mockServer(ok, down);
+    await run(qc);
+    expect(qc.getQueryData<Language>(owner)?.published).toBe(false);
+    unwatch();
+  });
+
+  it("failure + failed re-read: the former owner is left alone", async () => {
+    const qc = makeClient();
+    const unwatch = watch(qc, owner, ownerRow);
+    mockServer(fail, down);
+    await run(qc);
+    expect(qc.getQueryData<Language>(owner)?.published).toBe(true);
+    unwatch();
+  });
+
+  it("success + failed re-read: a row that doesn't hold the code is left alone", async () => {
+    const qc = makeClient();
+    const other = languageQueryKeys.language("swahili", "jordan");
+    const unwatch = watch(qc, other, {
+      name: "swahili",
+      document: "",
+      published: true,
+      code: "swh",
+    });
+    mockServer(ok, down);
+    await run(qc);
+    expect(qc.getQueryData<Language>(other)?.published).toBe(true);
+    unwatch();
+  });
+
+  // A GET that never answers (and ignores its abort signal).
+  const hangingGets = (post: () => Response) =>
+    vi
+      .spyOn(globalThis, "fetch")
+      .mockImplementation((_url, init) =>
+        (init?.method ?? "GET") === "POST"
+          ? Promise.resolve(post())
+          : new Promise<Response>(() => {})
+      );
+
+  it("a hung re-read of an open row ends at the timeout; the transfer stops pending", async () => {
+    const qc = makeClient();
+    const unwatch = watch(qc, owner, ownerRow);
+    hangingGets(ok);
+    const settled = await Promise.race([
+      run(qc).then(() => "settled"),
+      new Promise((r) => setTimeout(() => r("hung"), 2000)),
+    ]);
+    expect(settled).toBe("settled");
+    expect(qc.isMutating({ mutationKey: TRANSFER_MUTATION_KEY })).toBe(0);
+    // Timed out after a success: treated like a failed read.
+    expect(qc.getQueryData<Language>(owner)?.published).toBe(false);
+    unwatch();
+  });
+
+  it("failure + hung re-read of the target: falls back to published", async () => {
+    const qc = makeClient();
+    const unwatch = watch(qc, target, {
+      name: "msa",
+      document: "",
+      published: false,
+    });
+    hangingGets(fail);
+    const settled = await Promise.race([
+      run(qc).then(() => "settled"),
+      new Promise((r) => setTimeout(() => r("hung"), 2000)),
+    ]);
+    expect(settled).toBe("settled");
+    expect(qc.getQueryData<Language>(target)?.published).toBe(true);
+    unwatch();
+  });
+
+  it("fetchLanguageNow rejects with ReadTimeoutError at its limit", async () => {
+    const qc = makeClient();
+    hangingGets(ok);
+    await expect(fetchLanguageNow(qc, "msa", null, 20)).rejects.toBeInstanceOf(
+      ReadTimeoutError
+    );
   });
 });
