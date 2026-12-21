@@ -5,8 +5,12 @@ import {
   type QueryClient,
 } from "@tanstack/react-query";
 
-import { publishedAfterTransfer, registryKeyOf } from "@/lib/language-identity";
+import { publishedAfterTransfer } from "@/lib/language-identity";
 import * as languagesApi from "@/lib/languages-api";
+import type {
+  LanguageCodeTransferResult,
+  LanguageOwner,
+} from "@/lib/languages-api";
 import type {
   Language,
   LanguageVariant,
@@ -268,8 +272,10 @@ export function useLanguageRegistry() {
 }
 
 // Read a language from the server now, bypassing the cache. Unlike a query's
-// refetch(), this rejects when the read fails, so a caller can tell a fresh
-// row from the stale cached one. The result also lands in the cache.
+// refetch(), this rejects when the read fails or times out, so a caller can
+// tell a fresh row from the stale cached one. The result also lands in the
+// cache. (If something else cancels this read, fetchQuery resolves with the
+// cached row instead; nothing does while a transfer is settling.)
 //
 // It cancels any read of the row already in flight first: fetchQuery would
 // otherwise join that read, and one that started before a transfer finished
@@ -288,6 +294,9 @@ export async function fetchLanguageNow(
         languagesApi.getLanguage(name, s, org)
       ),
     staleTime: 0,
+    // Run even while the browser reports offline: a paused fetch would never
+    // start its timer and could hold a transfer pending (#372 review).
+    networkMode: "always",
   });
 }
 
@@ -299,7 +308,9 @@ export const REREAD_TIMEOUT_MS = 10_000;
 /** A read abandoned after its time limit (#372). */
 export class ReadTimeoutError extends Error {
   constructor(ms: number) {
-    super(`The read took longer than ${ms} ms.`);
+    super(
+      `The language didn't load within ${Math.round(ms / 1000)} seconds. Select it again to reload.`
+    );
     this.name = "ReadTimeoutError";
   }
 }
@@ -385,6 +396,8 @@ export interface LanguageCodeTransfer {
    * or null for the user's own org. Not always equal to `org`.
    */
   cacheOrg: string | null;
+  /** The signed-in user's org: what a null cache org stands for. */
+  sessionOrg: string | null;
 }
 
 // One key for every transfer mutation, so any page instance can see one is
@@ -424,20 +437,22 @@ function activeOtherLanguageRows(
 }
 
 // An open row's re-read failed or timed out (#372). If the transfer succeeded
-// and the row holds the code it moved, the worker unpublished it, so say so:
-// a stale `published: true` would make every save on it conflict (409) until
-// it was reselected. After a failed transfer, leave it: the worker may have
-// stopped before unpublishing, and a stale `true` loses nothing.
+// and this row is the copy the worker says it unpublished, say so: a stale
+// `published: true` would make every save on it conflict (409) until it was
+// reselected. Only that copy: another row that merely holds the code may be
+// live (the worker never touched it), and pinning it false would let its
+// next save unpublish it (#374 review). After a failed transfer, or when the
+// worker named no previous owner, leave the row: a stale `true` loses nothing.
 async function afterFailedReread(
   qc: QueryClient,
   name: string,
   org: string | null,
-  key: string,
-  transferSucceeded: boolean
+  previousOwner: LanguageOwner | null,
+  sessionOrg: string | null
 ): Promise<void> {
-  if (!transferSucceeded) return;
-  const row = qc.getQueryData<Language>(keys.language(name, org));
-  if (!row || registryKeyOf(row.code, row.variant) !== key) return;
+  if (!previousOwner) return;
+  if (name !== previousOwner.language) return;
+  if ((org ?? sessionOrg) !== previousOwner.org) return;
   await pinCachedPublished(qc, name, org, false).catch(() => {});
 }
 
@@ -457,7 +472,7 @@ export function transferLanguageCodeMutationOptions(
     mutationFn: ({ key, org, language }: LanguageCodeTransfer) =>
       languagesApi.transferLanguageCode(key, { org, language }),
     onSettled: async (
-      _data: unknown,
+      data: LanguageCodeTransferResult | undefined,
       error: unknown,
       v: LanguageCodeTransfer
     ) => {
@@ -500,7 +515,13 @@ export function transferLanguageCodeMutationOptions(
       await Promise.all(
         activeOtherLanguageRows(qc, v).map(([name, org]) =>
           fetchLanguageNow(qc, name, org, rereadTimeoutMs).catch(() =>
-            afterFailedReread(qc, name, org, v.key, !error)
+            afterFailedReread(
+              qc,
+              name,
+              org,
+              error ? null : (data?.previousOwner ?? null),
+              v.sessionOrg
+            )
           )
         )
       );

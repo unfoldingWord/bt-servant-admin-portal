@@ -337,7 +337,13 @@ describe("applyLanguageDeletionToCache", () => {
 // still says published. Invalidate alone leaves an unwatched row in the
 // cache, and the page's one-time sync would seed `published: true` from it.
 describe("transferLanguageCodeMutationOptions — stale rows after a transfer", () => {
-  const vars = { key: "arb", org: "acme", language: "msa", cacheOrg: null };
+  const vars = {
+    key: "arb",
+    org: "acme",
+    language: "msa",
+    cacheOrg: null,
+    sessionOrg: "acme",
+  };
 
   it("evicts unwatched rows but keeps rows a page is showing", async () => {
     const qc = makeClient();
@@ -395,7 +401,13 @@ function mockServer(post: () => Response, get: () => Response) {
 // uses, with a page that opened during the transfer and loaded the stale
 // pre-transfer row.
 describe("transfer mutation reconciles the cache before it stops pending (#487)", () => {
-  const vars = { key: "arb", org: "acme", language: "msa", cacheOrg: null };
+  const vars = {
+    key: "arb",
+    org: "acme",
+    language: "msa",
+    cacheOrg: null,
+    sessionOrg: "acme",
+  };
   const target = languageQueryKeys.language("msa", null);
   const stale: Language = { name: "msa", document: "# d", published: false };
   const pendingFor = (qc: QueryClient) =>
@@ -635,7 +647,13 @@ describe("fetchLanguageNow (#487)", () => {
 
 // #372: a post-transfer re-read that fails or never returns.
 describe("post-transfer re-reads that fail or hang (#372)", () => {
-  const vars = { key: "arb", org: "acme", language: "msa", cacheOrg: null };
+  const vars = {
+    key: "arb",
+    org: "acme",
+    language: "msa",
+    cacheOrg: null,
+    sessionOrg: "acme",
+  };
   const target = languageQueryKeys.language("msa", null);
   const owner = languageQueryKeys.language("arabic", "jordan");
   const ownerRow: Language = {
@@ -645,7 +663,13 @@ describe("post-transfer re-reads that fail or hang (#372)", () => {
     code: "arb",
   };
   const ok = () =>
-    new Response(JSON.stringify({ key: "arb" }), { status: 200 });
+    new Response(
+      JSON.stringify({
+        key: "arb",
+        previous_owner: { org: "jordan", language: "arabic" },
+      }),
+      { status: 200 }
+    );
   const fail = () =>
     new Response(JSON.stringify({ error: "stopped" }), { status: 503 });
   const down = () => new Response("down", { status: 503 });
@@ -674,18 +698,47 @@ describe("post-transfer re-reads that fail or hang (#372)", () => {
     unwatch();
   });
 
-  it("success + failed re-read: a row that doesn't hold the code is left alone", async () => {
+  it("success + failed re-read: a row holding the code that isn't the previous owner is left alone", async () => {
+    // Another live copy with the same code (a registry inconsistency): the
+    // worker never touched it, so it must not be pinned unpublished.
     const qc = makeClient();
-    const other = languageQueryKeys.language("swahili", "jordan");
-    const unwatch = watch(qc, other, {
-      name: "swahili",
-      document: "",
-      published: true,
-      code: "swh",
-    });
+    const other = languageQueryKeys.language("arabic-2", "jordan");
+    const unwatch = watch(qc, other, { ...ownerRow, name: "arabic-2" });
     mockServer(ok, down);
     await run(qc);
     expect(qc.getQueryData<Language>(other)?.published).toBe(true);
+    unwatch();
+  });
+
+  it("success + failed re-read: the previous owner in the user's own org (null cache org) is pinned", async () => {
+    const qc = makeClient();
+    const own = languageQueryKeys.language("arabic", null);
+    const unwatch = watch(qc, own, ownerRow);
+    mockServer(
+      () =>
+        new Response(
+          JSON.stringify({
+            key: "arb",
+            previous_owner: { org: "acme", language: "arabic" },
+          }),
+          { status: 200 }
+        ),
+      down
+    );
+    await run(qc);
+    expect(qc.getQueryData<Language>(own)?.published).toBe(false);
+    unwatch();
+  });
+
+  it("success without a previous owner in the response: nothing is pinned", async () => {
+    const qc = makeClient();
+    const unwatch = watch(qc, owner, ownerRow);
+    mockServer(
+      () => new Response(JSON.stringify({ key: "arb" }), { status: 200 }),
+      down
+    );
+    await run(qc);
+    expect(qc.getQueryData<Language>(owner)?.published).toBe(true);
     unwatch();
   });
 

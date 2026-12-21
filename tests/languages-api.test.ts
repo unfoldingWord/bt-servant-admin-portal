@@ -624,11 +624,36 @@ describe("registry reads and transfer (#487)", () => {
     expect(await getLanguageRegistry()).toEqual([]);
   });
 
+  it("transferLanguageCode returns the worker's previous_owner (#374)", async () => {
+    vi.spyOn(globalThis, "fetch").mockResolvedValueOnce(
+      new Response(
+        JSON.stringify({
+          key: "arb",
+          previous_owner: { org: "jordan", language: "arabic" },
+        }),
+        { status: 200 }
+      )
+    );
+    expect(
+      await transferLanguageCode("arb", { org: "acme", language: "msa" })
+    ).toEqual({ previousOwner: { org: "jordan", language: "arabic" } });
+    vi.spyOn(globalThis, "fetch").mockResolvedValueOnce(
+      new Response(JSON.stringify({ previous_owner: { org: 3 } }), {
+        status: 200,
+      })
+    );
+    expect(
+      await transferLanguageCode("arb", { org: "acme", language: "msa" })
+    ).toEqual({ previousOwner: null });
+  });
+
   it("transferLanguageCode posts the target as to_org / to_language", async () => {
     const spy = vi
       .spyOn(globalThis, "fetch")
       .mockResolvedValueOnce(new Response("{}", { status: 200 }));
-    await transferLanguageCode("ind-dcv", { org: "acme", language: "indo" });
+    expect(
+      await transferLanguageCode("ind-dcv", { org: "acme", language: "indo" })
+    ).toEqual({ previousOwner: null });
     const [url, init] = spy.mock.calls[0]!;
     expect(String(url)).toBe("/api/config/language-registry/ind-dcv/transfer");
     expect((init as RequestInit).method).toBe("POST");
