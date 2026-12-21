@@ -1,6 +1,9 @@
 import { buildConfigUrl } from "@/lib/config-url";
 import type {
   Language,
+  LanguageCodeEntry,
+  LanguageRegistryEntry,
+  LanguageVariant,
   OrgDefaultLanguage,
   OrgLanguages,
 } from "@/types/language";
@@ -41,6 +44,45 @@ export class LanguageIsDefaultError extends Error {
     );
     this.name = "LanguageIsDefaultError";
   }
+}
+
+// worker#487 — a save or transfer the worker refused with 409 because of the
+// global language registry: another language holds the code
+// (`language_code_owned`), a transfer of it is unfinished
+// (`language_transfer_unfinished`), or the language changed under this save
+// (`language_changed`). The worker writes a sentence the user can act on, so
+// it is the message as-is.
+export class LanguageCodeConflictError extends Error {
+  constructor(
+    message: string,
+    public readonly code: string,
+    public readonly ownerOrg?: string,
+    public readonly ownerLanguage?: string
+  ) {
+    super(message);
+    this.name = "LanguageCodeConflictError";
+  }
+}
+
+// Read a 409 body into a LanguageCodeConflictError, or null when it isn't one.
+async function readCodeConflict(
+  res: Response
+): Promise<LanguageCodeConflictError | null> {
+  const body = (await res.json().catch(() => null)) as {
+    code?: unknown;
+    error?: unknown;
+    owner_org?: unknown;
+    owner_language?: unknown;
+  } | null;
+  if (typeof body?.code !== "string" || typeof body.error !== "string") {
+    return null;
+  }
+  return new LanguageCodeConflictError(
+    body.error,
+    body.code,
+    typeof body.owner_org === "string" ? body.owner_org : undefined,
+    typeof body.owner_language === "string" ? body.owner_language : undefined
+  );
 }
 
 // Status codes that mean "this worker has no languages-default route yet"
@@ -105,6 +147,9 @@ export async function putLanguage(
     label?: string;
     document: string;
     published?: boolean;
+    // worker#487 — omit to keep the stored value; `null` clears it.
+    code?: string | null;
+    variant?: LanguageVariant | null;
   },
   signal?: AbortSignal,
   org?: string | null
@@ -121,6 +166,10 @@ export async function putLanguage(
 
   if (res.status === 403) {
     throw new LanguageForbiddenError(name, "write");
+  }
+  if (res.status === 409) {
+    const conflict = await readCodeConflict(res.clone());
+    if (conflict) throw conflict;
   }
   if (!res.ok) {
     const text = await res.text().catch(() => "");
@@ -281,4 +330,72 @@ export async function setOrgDefaultLanguage(
   const data: unknown = await res.json().catch(() => null);
   const echo = readDefaultName(data);
   return { supported: true, name: echo.present ? echo.name : name };
+}
+
+// ---------------------------------------------------------------------------
+// Global language registry (worker#487)
+// ---------------------------------------------------------------------------
+
+export async function listLanguageCodes(
+  signal?: AbortSignal
+): Promise<LanguageCodeEntry[]> {
+  const res = await fetch("/api/config/language-codes", {
+    headers: SAME_ORIGIN_HEADERS,
+    signal,
+  });
+  if (!res.ok) {
+    const body = await res.text().catch(() => "");
+    throw new Error(`Failed to load language codes (${res.status}): ${body}`);
+  }
+  const data = (await res.json()) as { codes?: LanguageCodeEntry[] };
+  return data.codes ?? [];
+}
+
+export async function getLanguageRegistry(
+  signal?: AbortSignal
+): Promise<LanguageRegistryEntry[]> {
+  const res = await fetch("/api/config/language-registry", {
+    headers: SAME_ORIGIN_HEADERS,
+    signal,
+  });
+  if (!res.ok) {
+    const body = await res.text().catch(() => "");
+    throw new Error(
+      `Failed to load the language registry (${res.status}): ${body}`
+    );
+  }
+  const data = (await res.json()) as { entries?: LanguageRegistryEntry[] };
+  return data.entries ?? [];
+}
+
+// Super-admin only (the portal server refuses anyone else with 403).
+export async function transferLanguageCode(
+  key: string,
+  target: { org: string; language: string },
+  signal?: AbortSignal
+): Promise<void> {
+  const res = await fetch(
+    `/api/config/language-registry/${encodeURIComponent(key)}/transfer`,
+    {
+      method: "POST",
+      headers: { "Content-Type": "application/json", ...SAME_ORIGIN_HEADERS },
+      body: JSON.stringify({
+        to_org: target.org,
+        to_language: target.language,
+      }),
+      signal,
+    }
+  );
+  if (res.status === 409) {
+    const conflict = await readCodeConflict(res.clone());
+    if (conflict) throw conflict;
+  }
+  if (!res.ok) {
+    const data = (await res.json().catch(() => null)) as {
+      error?: unknown;
+    } | null;
+    const detail =
+      typeof data?.error === "string" ? data.error : `status ${res.status}`;
+    throw new Error(`Transfer failed: ${detail}`);
+  }
 }

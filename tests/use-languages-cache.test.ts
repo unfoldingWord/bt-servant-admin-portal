@@ -1,13 +1,18 @@
-import { QueryClient } from "@tanstack/react-query";
+import { QueryClient, QueryObserver } from "@tanstack/react-query";
 import { afterEach, describe, expect, it, vi } from "vitest";
 
 import {
   applyLanguageDeletionToCache,
   applyOrgDefaultToCache,
+  TRANSFER_MUTATION_KEY,
+  fetchLanguageNow,
+  isTransferOf,
   languageDeleteMutationOptions,
   languageQueryKeys,
   languageSaveMutationOptions,
   orgDefaultMutationOptions,
+  pinCachedPublished,
+  transferLanguageCodeMutationOptions,
 } from "../src/hooks/use-languages";
 import type {
   Language,
@@ -213,7 +218,12 @@ describe("languageSaveMutationOptions — org travels in the variables", () => {
       body: { document: "x" },
       org: "alpha",
     });
-    for (const key of invalidatedKeys(invalidateSpy)) {
+    // The language registry (#487) is one table for every org, so its key
+    // carries no org; every org-scoped key must be the mutate-time org.
+    const keys = invalidatedKeys(invalidateSpy);
+    expect(keys).toContainEqual([...languageQueryKeys.registry]);
+    for (const key of keys) {
+      if (key[0] === languageQueryKeys.registry[0]) continue;
       expect(key).toContain("alpha");
     }
     // The seed and the cancel are pinned to the mutate-time org too.
@@ -319,5 +329,305 @@ describe("applyLanguageDeletionToCache", () => {
     for (const key of invalidatedKeys(spy)) {
       expect(key).toContain("word-collective");
     }
+  });
+});
+
+// Bench round 1 (Frank #2): after a transfer, the former owner's cached row
+// still says published. Invalidate alone leaves an unwatched row in the
+// cache, and the page's one-time sync would seed `published: true` from it.
+describe("transferLanguageCodeMutationOptions — stale rows after a transfer", () => {
+  const vars = { key: "arb", org: "acme", language: "msa", cacheOrg: null };
+
+  it("evicts unwatched rows but keeps rows a page is showing", async () => {
+    const qc = makeClient();
+    const formerOwner = languageQueryKeys.language("arabic", "jordan");
+    qc.setQueryData<Language>(formerOwner, {
+      name: "arabic",
+      document: "",
+      published: true,
+      code: "arb",
+    });
+    qc.setQueryData(languageQueryKeys.registry, []);
+    const target = languageQueryKeys.language("msa", null);
+    const unwatch = watch(qc, target, {
+      name: "msa",
+      document: "# d",
+      published: false,
+    });
+    await transferLanguageCodeMutationOptions(qc).onSettled(
+      undefined,
+      null,
+      vars
+    );
+    expect(qc.getQueryData(formerOwner)).toBeUndefined();
+    // The row on screen survives (and now says published).
+    expect(qc.getQueryData<Language>(target)?.published).toBe(true);
+    // The registry is refreshed, not dropped.
+    expect(qc.getQueryData(languageQueryKeys.registry)).toEqual([]);
+    unwatch();
+  });
+});
+
+// A page observing a row, as an open Languages page does. staleTime: Infinity
+// so subscribing doesn't fetch; the row stays "active" (not evictable).
+function watch(qc: QueryClient, queryKey: readonly unknown[], row: Language) {
+  qc.setQueryData(queryKey, row);
+  const observer = new QueryObserver(qc, {
+    queryKey,
+    queryFn: () => new Promise<Language>(() => {}),
+    staleTime: Infinity,
+  });
+  return observer.subscribe(() => {});
+}
+
+// Route fetch by method: the transfer POST and the language GET.
+function mockServer(post: () => Response, get: () => Response) {
+  return vi
+    .spyOn(globalThis, "fetch")
+    .mockImplementation((_url, init) =>
+      Promise.resolve((init?.method ?? "GET") === "POST" ? post() : get())
+    );
+}
+
+// #487 bench round 4 (Frank): transfer handling must not live in the page
+// that started it. Driven through the mutation cache, the same path the page
+// uses, with a page that opened during the transfer and loaded the stale
+// pre-transfer row.
+describe("transfer mutation reconciles the cache before it stops pending (#487)", () => {
+  const vars = { key: "arb", org: "acme", language: "msa", cacheOrg: null };
+  const target = languageQueryKeys.language("msa", null);
+  const stale: Language = { name: "msa", document: "# d", published: false };
+  const pendingFor = (qc: QueryClient) =>
+    qc.isMutating({
+      mutationKey: TRANSFER_MUTATION_KEY,
+      predicate: (m) => isTransferOf(m.state.variables, "msa", null),
+    });
+  const run = (qc: QueryClient) =>
+    qc
+      .getMutationCache()
+      .build(qc, transferLanguageCodeMutationOptions(qc))
+      .execute(vars)
+      .catch(() => null);
+
+  it("success: pending until the reopened page's row says published", async () => {
+    const qc = makeClient();
+    const unwatch = watch(qc, target, stale);
+    let answer: (r: Response) => void = () => {};
+    vi.spyOn(globalThis, "fetch").mockImplementation(
+      () => new Promise<Response>((res) => (answer = res))
+    );
+    // What the row says at the moment the mutation stops being pending: the
+    // moment a page re-enables its saves.
+    let rowWhenSettled: boolean | undefined | "never" = "never";
+    const unsub = qc.getMutationCache().subscribe((e) => {
+      const status = e.mutation?.state.status;
+      if (e.type === "updated" && (status === "success" || status === "error"))
+        rowWhenSettled = qc.getQueryData<Language>(target)?.published;
+    });
+    const done = run(qc);
+    await Promise.resolve();
+    expect(pendingFor(qc)).toBe(1);
+    answer(new Response(JSON.stringify({ key: "arb" }), { status: 200 }));
+    await done;
+    expect(pendingFor(qc)).toBe(0);
+    expect(rowWhenSettled).toBe(true);
+    expect(qc.getQueryData<Language>(target)?.published).toBe(true);
+    unsub();
+    unwatch();
+  });
+
+  it("failure: a successful re-read decides", async () => {
+    for (const published of [true, false]) {
+      const qc = makeClient();
+      const unwatch = watch(
+        qc,
+        target,
+        published ? stale : { ...stale, published: true }
+      );
+      mockServer(
+        () =>
+          new Response(JSON.stringify({ error: "stopped" }), { status: 503 }),
+        () =>
+          new Response(JSON.stringify({ ...stale, published }), { status: 200 })
+      );
+      await run(qc);
+      expect(qc.getQueryData<Language>(target)?.published).toBe(published);
+      unwatch();
+      vi.restoreAllMocks();
+    }
+  });
+
+  it("failure with an unreadable row: assume published", async () => {
+    const qc = makeClient();
+    const unwatch = watch(qc, target, stale);
+    mockServer(
+      () => new Response(JSON.stringify({ error: "stopped" }), { status: 503 }),
+      () => new Response("down", { status: 503 })
+    );
+    await run(qc);
+    expect(qc.getQueryData<Language>(target)?.published).toBe(true);
+    unwatch();
+  });
+
+  // Bench round 5 (Frank): the former owner opened mid-transfer is an ACTIVE
+  // row, so eviction keeps it. Its page adopts `published` from the cache
+  // when the transfer settles, so the row must already be re-read by then.
+  it("success: an open former owner's row is re-read before it stops pending", async () => {
+    const qc = makeClient();
+    const unwatchTarget = watch(qc, target, stale);
+    const formerOwner = languageQueryKeys.language("arabic", "jordan");
+    const owner: Language = {
+      name: "arabic",
+      document: "# local",
+      published: true,
+      code: "arb",
+    };
+    const unwatchOwner = watch(qc, formerOwner, owner);
+    const fetchSpy = mockServer(
+      () => new Response(JSON.stringify({ key: "arb" }), { status: 200 }),
+      () => new Response(JSON.stringify({ ...owner, published: false }))
+    );
+    let ownerWhenSettled: boolean | undefined | "never" = "never";
+    const unsub = qc.getMutationCache().subscribe((e) => {
+      const status = e.mutation?.state.status;
+      if (e.type === "updated" && (status === "success" || status === "error"))
+        ownerWhenSettled = qc.getQueryData<Language>(formerOwner)?.published;
+    });
+    await run(qc);
+    expect(ownerWhenSettled).toBe(false);
+    // The target is pinned, not re-read, on success.
+    expect(qc.getQueryData<Language>(target)?.published).toBe(true);
+    const gets = fetchSpy.mock.calls.filter(
+      ([, init]) => (init?.method ?? "GET") === "GET"
+    );
+    expect(gets.length).toBeGreaterThan(0);
+    expect(gets.every(([url]) => /\/arabic\b/.test(String(url)))).toBe(true);
+    unsub();
+    unwatchOwner();
+    unwatchTarget();
+  });
+
+  it("isTransferOf matches only the same language and cache org", () => {
+    expect(isTransferOf(vars, "msa", null)).toBe(true);
+    expect(isTransferOf(vars, "msa", "acme")).toBe(false);
+    expect(isTransferOf(vars, "other", null)).toBe(false);
+    expect(isTransferOf(undefined, "msa", null)).toBe(false);
+    expect(isTransferOf(vars, null, null)).toBe(false);
+  });
+});
+
+// #487 bench round 2 (Frank): after a successful transfer the target's cached
+// row must say published before saves are unblocked. Otherwise leaving and
+// reopening the language reloads the pre-transfer `published: false`, and the
+// next save unpublishes it and frees the code.
+describe("pinCachedPublished (#487)", () => {
+  it("still writes the row when a cancel rejects", async () => {
+    const qc = makeClient();
+    const key = languageQueryKeys.language("msa", null);
+    qc.setQueryData<Language>(key, {
+      name: "msa",
+      document: "",
+      published: false,
+    });
+    vi.spyOn(qc, "cancelQueries").mockRejectedValue(new Error("boom"));
+    await pinCachedPublished(qc, "msa", null, true);
+    expect(qc.getQueryData<Language>(key)?.published).toBe(true);
+    vi.restoreAllMocks();
+  });
+
+  const row: Language = { name: "msa", document: "# d", published: false };
+
+  it("writes the decided flag into the detail row and the list row", async () => {
+    const qc = makeClient();
+    qc.setQueryData(languageQueryKeys.language("msa", "acme"), row);
+    qc.setQueryData<OrgLanguages>(languageQueryKeys.languages("acme"), {
+      languages: [row, { name: "other", document: "", published: false }],
+    });
+    await pinCachedPublished(qc, "msa", "acme", true);
+    expect(
+      qc.getQueryData(languageQueryKeys.language("msa", "acme"))
+    ).toMatchObject({
+      published: true,
+      document: "# d",
+    });
+    const list = qc.getQueryData<OrgLanguages>(
+      languageQueryKeys.languages("acme")
+    );
+    expect(list?.languages.map((l) => l.published)).toEqual([true, false]);
+  });
+
+  it("a read started before the transfer can't land afterwards and put false back", async () => {
+    const qc = makeClient();
+    qc.setQueryData(languageQueryKeys.language("msa", "acme"), row);
+    // A slow pre-transfer read that would answer `published: false`.
+    let release: (r: Language) => void = () => {};
+    const stale = qc
+      .fetchQuery({
+        queryKey: languageQueryKeys.language("msa", "acme"),
+        queryFn: () => new Promise<Language>((res) => (release = res)),
+        staleTime: 0,
+      })
+      .catch(() => null);
+    // Keep the follow-up invalidation from fetching (no observer, no queryFn).
+    await pinCachedPublished(qc, "msa", "acme", true);
+    release({ ...row, published: false });
+    await stale;
+    expect(
+      qc.getQueryData<Language>(languageQueryKeys.language("msa", "acme"))
+        ?.published
+    ).toBe(true);
+  });
+
+  it("leaves other orgs' caches alone", async () => {
+    const qc = makeClient();
+    qc.setQueryData(languageQueryKeys.language("msa", "beta"), row);
+    await pinCachedPublished(qc, "msa", "acme", true);
+    expect(
+      qc.getQueryData<Language>(languageQueryKeys.language("msa", "beta"))
+        ?.published
+    ).toBe(false);
+  });
+});
+
+// #487 bench round 3 (George): the failure-path re-read after a transfer must
+// be a GET that starts after the transfer. fetchQuery joins a read already in
+// flight, and one started before the transfer could answer with the
+// pre-transfer `published: false`.
+describe("fetchLanguageNow (#487)", () => {
+  it("doesn't adopt a pre-transfer read that is still in flight", async () => {
+    const qc = makeClient();
+    const key = languageQueryKeys.language("msa", "acme");
+    let release: (r: Language) => void = () => {};
+    const stale = qc
+      .fetchQuery({
+        queryKey: key,
+        queryFn: () => new Promise<Language>((res) => (release = res)),
+        staleTime: 0,
+      })
+      .catch(() => null);
+    // The post-transfer server answer.
+    const fetchSpy = vi
+      .spyOn(globalThis, "fetch")
+      .mockResolvedValue(
+        new Response(
+          JSON.stringify({ name: "msa", document: "# d", published: true }),
+          { status: 200 }
+        )
+      );
+    const fresh = await fetchLanguageNow(qc, "msa", "acme");
+    expect(fresh.published).toBe(true);
+    expect(fetchSpy).toHaveBeenCalledTimes(1);
+    // The cancelled pre-transfer read answers late; it changes nothing.
+    release({ name: "msa", document: "# d", published: false });
+    await stale;
+    expect(qc.getQueryData<Language>(key)?.published).toBe(true);
+  });
+
+  it("rejects when the read fails, so the caller knows it got nothing", async () => {
+    const qc = makeClient();
+    vi.spyOn(globalThis, "fetch").mockResolvedValue(
+      new Response("down", { status: 503 })
+    );
+    await expect(fetchLanguageNow(qc, "msa", "acme")).rejects.toThrow();
   });
 });

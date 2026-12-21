@@ -5,9 +5,11 @@ import {
   type QueryClient,
 } from "@tanstack/react-query";
 
+import { publishedAfterTransfer } from "@/lib/language-identity";
 import * as languagesApi from "@/lib/languages-api";
 import type {
   Language,
+  LanguageVariant,
   OrgDefaultLanguage,
   OrgLanguages,
 } from "@/types/language";
@@ -23,6 +25,9 @@ const keys = {
   // literally named "default" — the same collision worker#236 avoided by
   // naming the route `languages-default` instead of `languages/default`.
   orgDefault: (org: string | null) => ["languages-default", org] as const,
+  // worker#487 — org-less: one registry and one code list for every org.
+  registry: ["language-registry"] as const,
+  codes: ["language-codes"] as const,
 };
 
 function normalize(org?: string | null): string | null {
@@ -48,7 +53,13 @@ export function useLanguage(name: string | null, org?: string | null) {
 
 export interface LanguageSaveTarget {
   name: string;
-  body: { label?: string; document: string; published?: boolean };
+  body: {
+    label?: string;
+    document: string;
+    published?: boolean;
+    code?: string | null;
+    variant?: LanguageVariant | null;
+  };
   org: string | null;
 }
 
@@ -96,6 +107,8 @@ export function languageSaveMutationOptions(qc: QueryClient) {
           : old
       );
       void qc.invalidateQueries({ queryKey: keys.languages(org) });
+      // A publish, unpublish or code change moves a registry claim (#487).
+      void qc.invalidateQueries({ queryKey: keys.registry });
     },
   };
 }
@@ -231,3 +244,198 @@ export function applyLanguageDeletionToCache(
 // Exported for unit tests (tests/use-languages-cache.test.ts) so the
 // key-collision rule above is asserted, not just commented.
 export const languageQueryKeys = keys;
+
+// ---------------------------------------------------------------------------
+// Global language registry (worker#487)
+// ---------------------------------------------------------------------------
+
+// The ISO list changes only when the worker regenerates its table, so it is
+// fetched once per session. Loaded only when the picker needs it (~8k rows).
+export function useLanguageCodes(enabled: boolean) {
+  return useQuery({
+    queryKey: keys.codes,
+    queryFn: ({ signal }) => languagesApi.listLanguageCodes(signal),
+    enabled,
+    staleTime: Infinity,
+  });
+}
+
+export function useLanguageRegistry() {
+  return useQuery({
+    queryKey: keys.registry,
+    queryFn: ({ signal }) => languagesApi.getLanguageRegistry(signal),
+  });
+}
+
+// Read a language from the server now, bypassing the cache. Unlike a query's
+// refetch(), this rejects when the read fails, so a caller can tell a fresh
+// row from the stale cached one. The result also lands in the cache.
+//
+// It cancels any read of the row already in flight first: fetchQuery would
+// otherwise join that read, and one that started before a transfer finished
+// could answer with the pre-transfer row (bench round 3, George).
+export async function fetchLanguageNow(
+  qc: QueryClient,
+  name: string,
+  org: string | null
+): Promise<Language> {
+  await qc.cancelQueries({ queryKey: keys.language(name, org), exact: true });
+  return qc.fetchQuery({
+    queryKey: keys.language(name, org),
+    queryFn: ({ signal }) => languagesApi.getLanguage(name, signal, org),
+    staleTime: 0,
+  });
+}
+
+// After a transfer, make the cached row for the target agree with the
+// `published` the page decided, before the page stops blocking saves (bench
+// round 2, Frank). The page re-reads its local state from this cache when the
+// language is opened again; if a slow or failed refetch left the pre-transfer
+// `published: false` there, leaving and reopening the language would reload
+// it, and the next save would unpublish it and free the code.
+//
+// Order matters: cancel first, so a read that started before the transfer
+// can't land afterwards and put the old value back; then write; then start a
+// fresh read, whose answer comes from after the transfer.
+export async function pinCachedPublished(
+  qc: QueryClient,
+  name: string,
+  org: string | null,
+  published: boolean
+): Promise<void> {
+  // A failed cancel must not skip the write: the page takes `published` from
+  // this row when the transfer settles (bench round 5, George low).
+  await qc
+    .cancelQueries({ queryKey: keys.language(name, org), exact: true })
+    .catch(() => {});
+  await qc
+    .cancelQueries({ queryKey: keys.languages(org), exact: true })
+    .catch(() => {});
+  qc.setQueryData<Language>(keys.language(name, org), (old) =>
+    old ? { ...old, published } : old
+  );
+  qc.setQueryData<OrgLanguages>(keys.languages(org), (old) =>
+    old
+      ? {
+          ...old,
+          languages: old.languages.map((l) =>
+            l.name === name ? { ...l, published } : l
+          ),
+        }
+      : old
+  );
+  void qc.invalidateQueries({
+    queryKey: keys.language(name, org),
+    exact: true,
+  });
+  void qc.invalidateQueries({ queryKey: keys.languages(org), exact: true });
+}
+
+export interface LanguageCodeTransfer {
+  key: string;
+  /** The org that gets the code (sent to the worker). */
+  org: string;
+  language: string;
+  /**
+   * The org part of the page's cache keys for this language: the context org,
+   * or null for the user's own org. Not always equal to `org`.
+   */
+  cacheOrg: string | null;
+}
+
+// One key for every transfer mutation, so any page instance can see one is
+// pending (useIsMutating), including a page mounted after it started.
+export const TRANSFER_MUTATION_KEY = ["language-transfer"] as const;
+
+// Is a transfer of this language (in this cache org) pending? For
+// useIsMutating's predicate.
+export function isTransferOf(
+  variables: unknown,
+  language: string | null,
+  cacheOrg: string | null
+): boolean {
+  const v = variables as Partial<LanguageCodeTransfer> | undefined;
+  return (
+    language !== null && v?.language === language && v.cacheOrg === cacheOrg
+  );
+}
+
+// The [name, cacheOrg] of each language detail row a page is watching, other
+// than the transfer's target.
+function activeOtherLanguageRows(
+  qc: QueryClient,
+  v: LanguageCodeTransfer
+): [string, string | null][] {
+  const rows: [string, string | null][] = [];
+  for (const q of qc
+    .getQueryCache()
+    .findAll({ queryKey: ["languages"], type: "active" })) {
+    const [, name, org] = q.queryKey;
+    if (q.queryKey.length !== 3 || typeof name !== "string") continue;
+    if (org !== null && typeof org !== "string") continue;
+    if (name === v.language && org === v.cacheOrg) continue;
+    rows.push([name, org]);
+  }
+  return rows;
+}
+
+// Everything that must happen after a transfer happens here, in the
+// mutation's own handlers, not in the page that started it (bench round 4,
+// Frank): the page can be left and reopened while a transfer runs, and a
+// reopened page would never hear from a handler on the old one. TanStack
+// awaits these handlers before the mutation stops being pending, so a page
+// that waits on the pending state reads a cache that already agrees.
+export function transferLanguageCodeMutationOptions(qc: QueryClient) {
+  return {
+    mutationKey: TRANSFER_MUTATION_KEY,
+    mutationFn: ({ key, org, language }: LanguageCodeTransfer) =>
+      languagesApi.transferLanguageCode(key, { org, language }),
+    onSettled: async (
+      _data: unknown,
+      error: unknown,
+      v: LanguageCodeTransfer
+    ) => {
+      void qc.invalidateQueries({ queryKey: keys.registry });
+      // Evict rows nobody is watching (the former owner, typically). Invalidate
+      // alone only marks them stale: returning to one would serve its cached
+      // `published: true` to the page's one-time sync, and its next save would
+      // try to reclaim the code (bench round 1, Frank #2).
+      qc.removeQueries({ queryKey: ["languages"], type: "inactive" });
+      // A failed transfer may still have published the target (the worker
+      // stops partway), so re-read it; a success needs no re-read.
+      let reread: { ok: true; published: boolean } | { ok: false } = {
+        ok: false,
+      };
+      if (error) {
+        try {
+          const row = await fetchLanguageNow(qc, v.language, v.cacheOrg);
+          reread = { ok: true, published: row.published === true };
+        } catch {
+          // Leave ok: false; publishedAfterTransfer decides.
+        }
+      }
+      const published = publishedAfterTransfer(!error, reread);
+      await pinCachedPublished(qc, v.language, v.cacheOrg, published).catch(
+        () => {}
+      );
+      // Re-read every other row a page is showing, before the mutation stops
+      // pending. The former owner can be open (left through "Leave anyway",
+      // then selected mid-transfer) with the pre-transfer `published: true`;
+      // the worker has made it a draft. Pages take `published` from the cache
+      // when a transfer settles, so this read must land first, or the former
+      // owner's next save asks to publish and gets a 409 (bench round 5, Frank).
+      // A failed read leaves the old row: saves 409 until a reload, nothing lost.
+      await Promise.all(
+        activeOtherLanguageRows(qc, v).map(([name, org]) =>
+          fetchLanguageNow(qc, name, org).catch(() => {})
+        )
+      );
+      void qc.invalidateQueries({ queryKey: ["languages"] });
+    },
+  };
+}
+
+export function useTransferLanguageCode() {
+  const qc = useQueryClient();
+  return useMutation(transferLanguageCodeMutationOptions(qc));
+}
