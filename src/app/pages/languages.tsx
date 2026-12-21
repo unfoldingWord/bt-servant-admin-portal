@@ -2,7 +2,7 @@ import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { faSpinnerThird } from "@fortawesome/pro-light-svg-icons";
 import { FontAwesomeIcon } from "@fortawesome/react-fontawesome";
 import { Save } from "lucide-react";
-import { useIsMutating, useQueryClient } from "@tanstack/react-query";
+import { useMutationState, useQueryClient } from "@tanstack/react-query";
 import { useBlocker } from "react-router";
 
 import { useAuthStore } from "@/lib/auth-store";
@@ -304,12 +304,18 @@ export function LanguagesPage() {
   // save path waits on `isSaving`. The mutation stays pending until its own
   // handlers have re-read the row and pinned the cache.
   const queryClient = useQueryClient();
-  const transferPending =
-    useIsMutating({
-      mutationKey: TRANSFER_MUTATION_KEY,
-      predicate: (m) =>
-        isTransferOf(m.state.variables, selectedLanguage, contextOrg),
-    }) > 0;
+  // Subscribe to the pending transfers' variables and filter by selection
+  // here, at render. A selection-dependent filter inside the hook would go
+  // stale: useMutationState recomputes only on mutation-cache events, not
+  // when its filter changes, so selecting the target mid-transfer would read
+  // "not pending" and miss the settle (round 6 review).
+  const pendingTransfers = useMutationState({
+    filters: { mutationKey: TRANSFER_MUTATION_KEY, status: "pending" },
+    select: (m) => m.state.variables,
+  });
+  const transferPending = pendingTransfers.some((v) =>
+    isTransferOf(v, selectedLanguage, contextOrg)
+  );
   const isSaving = saveLanguage.isPending || transferPending;
   // When a transfer to the selected language settles, take `published` from
   // the cache its handlers pinned. This runs during render, not in an effect:

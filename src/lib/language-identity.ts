@@ -108,13 +108,6 @@ export function publishedAfterTransfer(
 }
 
 /**
- * Why a code transfer must not start now, or null when it may. A second
- * transfer must wait for the first to settle (re-read included), and any
- * in-flight save must land first: an autosave carries the `published: false`
- * the page knew before the transfer, so landing after it would unpublish the
- * target and free the code it just took.
- */
-/**
  * The `published` value a Languages page should hold once a transfer settles,
  * or null to leave it alone. Called during render when the transfer's pending
  * state changes, so the corrected value is in place before any effect (the
@@ -144,6 +137,13 @@ export class TransferBlockedError extends Error {
   }
 }
 
+/**
+ * Why a code transfer must not start now, or null when it may. A second
+ * transfer must wait for the first to settle (re-read included), and any
+ * in-flight save must land first: an autosave carries the `published: false`
+ * the page knew before the transfer, so landing after it would unpublish the
+ * target and free the code it just took.
+ */
 export function transferBlockedReason(state: {
   transferInFlight: boolean;
   mutationsInFlight: number;
