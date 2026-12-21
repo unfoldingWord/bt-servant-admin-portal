@@ -5,6 +5,7 @@ import {
   publishedAfterTransfer,
   registryKeyOf,
   searchLanguageCodes,
+  transferBlockedReason,
 } from "@/lib/language-identity";
 import type { LanguageRegistryEntry } from "@/types/language";
 
@@ -127,5 +128,25 @@ describe("publishedAfterTransfer (#487)", () => {
 
   it("after a failure with no readable row, assume published (never unpublish by guess)", () => {
     expect(publishedAfterTransfer(false, { ok: false })).toBe(true);
+  });
+});
+
+describe("transferBlockedReason (bench round 1)", () => {
+  it("refuses while a save (e.g. an autosave started under the open dialog) is in flight", () => {
+    expect(
+      transferBlockedReason({ transferInFlight: false, mutationsInFlight: 1 })
+    ).toMatch(/save/);
+  });
+
+  it("refuses a second transfer until the first has settled", () => {
+    expect(
+      transferBlockedReason({ transferInFlight: true, mutationsInFlight: 0 })
+    ).toMatch(/already running/);
+  });
+
+  it("allows a transfer when nothing is in flight", () => {
+    expect(
+      transferBlockedReason({ transferInFlight: false, mutationsInFlight: 0 })
+    ).toBeNull();
   });
 });

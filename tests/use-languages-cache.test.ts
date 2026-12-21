@@ -8,6 +8,7 @@ import {
   languageQueryKeys,
   languageSaveMutationOptions,
   orgDefaultMutationOptions,
+  transferLanguageCodeMutationOptions,
 } from "../src/hooks/use-languages";
 import type {
   Language,
@@ -324,5 +325,26 @@ describe("applyLanguageDeletionToCache", () => {
     for (const key of invalidatedKeys(spy)) {
       expect(key).toContain("word-collective");
     }
+  });
+});
+
+// Bench round 1 (Frank #2): after a transfer, the former owner's cached row
+// still says published. Invalidate alone leaves an unwatched row in the
+// cache, and the page's one-time sync would seed `published: true` from it.
+describe("transferLanguageCodeMutationOptions — stale rows after a transfer", () => {
+  it("evicts unwatched language rows so a return to the former owner reads fresh", () => {
+    const qc = makeClient();
+    const formerOwner = languageQueryKeys.language("arabic", "jordan");
+    qc.setQueryData<Language>(formerOwner, {
+      name: "arabic",
+      document: "",
+      published: true,
+      code: "arb",
+    });
+    qc.setQueryData(languageQueryKeys.registry, []);
+    transferLanguageCodeMutationOptions(qc).onSettled();
+    expect(qc.getQueryData(formerOwner)).toBeUndefined();
+    // The registry is refreshed, not dropped.
+    expect(qc.getQueryData(languageQueryKeys.registry)).toEqual([]);
   });
 });

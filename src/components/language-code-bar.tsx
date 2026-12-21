@@ -143,6 +143,7 @@ export function LanguageCodeBar({
           org={org}
           onTransfer={onTransfer}
           isTransferring={isTransferring}
+          isSaving={isSaving}
           onClose={() => setTransferOf(null)}
         />
       )}
@@ -229,6 +230,7 @@ function TransferDialog({
   org,
   onTransfer,
   isTransferring,
+  isSaving,
   onClose,
 }: {
   ownership: HeldElsewhere;
@@ -236,6 +238,8 @@ function TransferDialog({
   org: string;
   onTransfer: (key: string) => Promise<void>;
   isTransferring: boolean;
+  /** A save started after the dialog opened (autosave); confirm waits. */
+  isSaving: boolean;
   onClose: () => void;
 }) {
   const [error, setError] = useState<string | null>(null);
@@ -280,7 +284,7 @@ function TransferDialog({
             Cancel
           </AlertDialogCancel>
           {/* Plain Button: AlertDialogAction closes before an error can show (#102). */}
-          <Button onClick={confirm} disabled={isTransferring}>
+          <Button onClick={confirm} disabled={isTransferring || isSaving}>
             {isTransferring
               ? "Transferring…"
               : error

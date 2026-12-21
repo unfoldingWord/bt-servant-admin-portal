@@ -106,3 +106,21 @@ export function publishedAfterTransfer(
   if (succeeded) return true;
   return reread.ok ? reread.published : true;
 }
+
+/**
+ * Why a code transfer must not start now, or null when it may. A second
+ * transfer must wait for the first to settle (re-read included), and any
+ * in-flight save must land first: an autosave carries the `published: false`
+ * the page knew before the transfer, so landing after it would unpublish the
+ * target and free the code it just took.
+ */
+export function transferBlockedReason(state: {
+  transferInFlight: boolean;
+  mutationsInFlight: number;
+}): string | null {
+  if (state.transferInFlight) return "A transfer is already running.";
+  if (state.mutationsInFlight > 0) {
+    return "Wait for the save to finish, then run the transfer.";
+  }
+  return null;
+}

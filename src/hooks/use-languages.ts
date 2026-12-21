@@ -287,16 +287,25 @@ export interface LanguageCodeTransfer {
   language: string;
 }
 
-export function useTransferLanguageCode() {
-  const qc = useQueryClient();
-  return useMutation({
+export function transferLanguageCodeMutationOptions(qc: QueryClient) {
+  return {
     mutationFn: ({ key, org, language }: LanguageCodeTransfer) =>
       languagesApi.transferLanguageCode(key, { org, language }),
     // A transfer publishes one org's copy and unpublishes another's, so every
     // cached language list and row may be stale.
     onSettled: () => {
       void qc.invalidateQueries({ queryKey: keys.registry });
+      // Evict rows nobody is watching (the former owner, typically). Invalidate
+      // alone only marks them stale: returning to one would serve its cached
+      // `published: true` to the page's one-time sync, and its next save would
+      // try to reclaim the code (bench round 1, Frank #2).
+      qc.removeQueries({ queryKey: ["languages"], type: "inactive" });
       void qc.invalidateQueries({ queryKey: ["languages"] });
     },
-  });
+  };
+}
+
+export function useTransferLanguageCode() {
+  const qc = useQueryClient();
+  return useMutation(transferLanguageCodeMutationOptions(qc));
 }

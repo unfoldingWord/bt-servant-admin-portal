@@ -16,7 +16,10 @@ import {
   isDefaultBlockedDeleteError,
   selectLanguageMutationBanner,
 } from "@/lib/language-error-surface";
-import { publishedAfterTransfer } from "@/lib/language-identity";
+import {
+  publishedAfterTransfer,
+  transferBlockedReason,
+} from "@/lib/language-identity";
 import {
   LanguageCodeConflictError,
   LanguageForbiddenError,
@@ -765,10 +768,23 @@ export function LanguagesPage() {
   // the code straight back.
   const transferCode = useTransferLanguageCode();
   const queryClient = useQueryClient();
+  // Synchronous: set before the first await, so a second confirm in the same
+  // frame sees it even though `transferBusy` hasn't rendered yet.
+  const transferInFlightRef = useRef(false);
   const handleTransferCode = useCallback(
     async (key: string) => {
       const homeOrg = contextOrg ?? user?.org;
       if (!selectedLanguage || !homeOrg) return;
+      // An autosave that started while the dialog was open carries
+      // `published: false`; landing after the transfer it would unpublish
+      // this language and free the code. Read the mutation cache, not
+      // render state, so a save that began this frame counts.
+      const blocked = transferBlockedReason({
+        transferInFlight: transferInFlightRef.current,
+        mutationsInFlight: queryClient.isMutating(),
+      });
+      if (blocked) throw new Error(blocked);
+      transferInFlightRef.current = true;
       const name = selectedLanguage;
       const target: SelectionTarget = { org: contextOrg, language: name };
       const targetGen = syncGenRef.current;
@@ -810,6 +826,7 @@ export function LanguagesPage() {
           setLastSyncedPublished(published);
         }
         setTransferBusy(false);
+        transferInFlightRef.current = false;
       }
     },
     [
