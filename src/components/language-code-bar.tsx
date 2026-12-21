@@ -71,7 +71,7 @@ export function LanguageCodeBar({
   const [pickerOpen, setPickerOpen] = useState(false);
   const [variantError, setVariantError] = useState<string | null>(null);
   // The owner the open transfer dialog is about, captured when it opened.
-  const [transferOf, setTransferOf] = useState<HeldElsewhere | null>(null);
+  const [transferOf, setTransferOf] = useState<TransferAsk | null>(null);
   const ownership = codeOwnership(language, org, registry.data);
   const hasCode = Boolean(language.code);
 
@@ -123,12 +123,40 @@ export function LanguageCodeBar({
           variant="ghost"
           size="sm"
           className="h-7"
-          onClick={() => setTransferOf(ownership)}
+          onClick={() =>
+            setTransferOf({
+              key: ownership.key,
+              from: { org: ownership.org, language: ownership.language },
+            })
+          }
           disabled={isSaving}
           title={isSaving ? "Wait for the save to finish." : undefined}
         >
           <ArrowRightLeft className="mr-1.5 size-3.5" />
           Transfer {ownership.key} here
+        </Button>
+      )}
+
+      {/* A transfer that stopped after pointing the registry here shows as
+          "this language owns it", which hides the button above. Re-running
+          the transfer to the current owner finishes it (the worker unpublishes
+          any copy still listed and clears the leftover list) and changes
+          nothing when it already finished, so super admins keep this way in. */}
+      {isSuperAdmin && ownership.kind === "holds" && (
+        <Button
+          variant="ghost"
+          size="sm"
+          className="text-muted-foreground h-7"
+          onClick={() => setTransferOf({ key: ownership.key, from: null })}
+          disabled={isSaving}
+          title={
+            isSaving
+              ? "Wait for the save to finish."
+              : `Finish a transfer of ${ownership.key} that stopped partway`
+          }
+        >
+          <ArrowRightLeft className="mr-1.5 size-3.5" />
+          Finish transfer
         </Button>
       )}
 
@@ -138,7 +166,7 @@ export function LanguageCodeBar({
           super admin run it again. */}
       {transferOf && (
         <TransferDialog
-          ownership={transferOf}
+          ask={transferOf}
           language={language}
           org={org}
           onTransfer={onTransfer}
@@ -222,10 +250,15 @@ function OwnershipStatus({
   }
 }
 
-type HeldElsewhere = Extract<CodeOwnership, { kind: "held-elsewhere" }>;
+/** What the open transfer dialog is about, captured when it opened. */
+interface TransferAsk {
+  key: string;
+  /** The owner it moves from, or null to finish a transfer to this language. */
+  from: { org: string; language: string } | null;
+}
 
 function TransferDialog({
-  ownership,
+  ask,
   language,
   org,
   onTransfer,
@@ -233,7 +266,7 @@ function TransferDialog({
   isSaving,
   onClose,
 }: {
-  ownership: HeldElsewhere;
+  ask: TransferAsk;
   language: Language;
   org: string;
   onTransfer: (key: string) => Promise<void>;
@@ -247,7 +280,7 @@ function TransferDialog({
 
   const confirm = () => {
     setError(null);
-    onTransfer(ownership.key)
+    onTransfer(ask.key)
       .then(onClose)
       .catch((e: unknown) => setError(errorText(e)));
   };
@@ -262,13 +295,26 @@ function TransferDialog({
       <AlertDialogContent>
         <AlertDialogHeader>
           <AlertDialogTitle>
-            Transfer {ownership.key} to &ldquo;{name}&rdquo;?
+            {ask.from
+              ? `Transfer ${ask.key} to “${name}”?`
+              : `Finish the transfer of ${ask.key}?`}
           </AlertDialogTitle>
           <AlertDialogDescription>
-            This publishes &ldquo;{name}&rdquo; in {org} and makes it the owner
-            of {ownership.key}. &ldquo;{ownership.language}&rdquo; in{" "}
-            {ownership.org} becomes a draft, so it stops shaping responses for
-            that org&rsquo;s users right away.
+            {ask.from ? (
+              <>
+                This publishes &ldquo;{name}&rdquo; in {org} and makes it the
+                owner of {ask.key}. &ldquo;{ask.from.language}&rdquo; in{" "}
+                {ask.from.org} becomes a draft, so it stops shaping responses
+                for that org&rsquo;s users right away.
+              </>
+            ) : (
+              <>
+                Use this if a transfer of {ask.key} to &ldquo;{name}&rdquo;
+                stopped partway. It makes sure &ldquo;{name}&rdquo; is published
+                and turns any other copy still holding {ask.key} into a draft.
+                If the transfer already finished, nothing changes.
+              </>
+            )}
           </AlertDialogDescription>
         </AlertDialogHeader>
         {error && (
@@ -289,7 +335,9 @@ function TransferDialog({
               ? "Transferring…"
               : error
                 ? "Run transfer again"
-                : "Transfer"}
+                : ask.from
+                  ? "Transfer"
+                  : "Finish transfer"}
           </Button>
         </AlertDialogFooter>
       </AlertDialogContent>

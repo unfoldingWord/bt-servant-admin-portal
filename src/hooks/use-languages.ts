@@ -269,11 +269,16 @@ export function useLanguageRegistry() {
 // Read a language from the server now, bypassing the cache. Unlike a query's
 // refetch(), this rejects when the read fails, so a caller can tell a fresh
 // row from the stale cached one. The result also lands in the cache.
-export function fetchLanguageNow(
+//
+// It cancels any read of the row already in flight first: fetchQuery would
+// otherwise join that read, and one that started before a transfer finished
+// could answer with the pre-transfer row (bench round 3, George).
+export async function fetchLanguageNow(
   qc: QueryClient,
   name: string,
   org: string | null
 ): Promise<Language> {
+  await qc.cancelQueries({ queryKey: keys.language(name, org), exact: true });
   return qc.fetchQuery({
     queryKey: keys.language(name, org),
     queryFn: ({ signal }) => languagesApi.getLanguage(name, signal, org),

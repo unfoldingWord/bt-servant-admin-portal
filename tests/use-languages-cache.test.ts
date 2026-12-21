@@ -4,6 +4,7 @@ import { afterEach, describe, expect, it, vi } from "vitest";
 import {
   applyLanguageDeletionToCache,
   applyOrgDefaultToCache,
+  fetchLanguageNow,
   languageDeleteMutationOptions,
   languageQueryKeys,
   languageSaveMutationOptions,
@@ -406,5 +407,48 @@ describe("pinCachedPublished (#487)", () => {
       qc.getQueryData<Language>(languageQueryKeys.language("msa", "beta"))
         ?.published
     ).toBe(false);
+  });
+});
+
+// #487 bench round 3 (George): the failure-path re-read after a transfer must
+// be a GET that starts after the transfer. fetchQuery joins a read already in
+// flight, and one started before the transfer could answer with the
+// pre-transfer `published: false`.
+describe("fetchLanguageNow (#487)", () => {
+  it("doesn't adopt a pre-transfer read that is still in flight", async () => {
+    const qc = makeClient();
+    const key = languageQueryKeys.language("msa", "acme");
+    let release: (r: Language) => void = () => {};
+    const stale = qc
+      .fetchQuery({
+        queryKey: key,
+        queryFn: () => new Promise<Language>((res) => (release = res)),
+        staleTime: 0,
+      })
+      .catch(() => null);
+    // The post-transfer server answer.
+    const fetchSpy = vi
+      .spyOn(globalThis, "fetch")
+      .mockResolvedValue(
+        new Response(
+          JSON.stringify({ name: "msa", document: "# d", published: true }),
+          { status: 200 }
+        )
+      );
+    const fresh = await fetchLanguageNow(qc, "msa", "acme");
+    expect(fresh.published).toBe(true);
+    expect(fetchSpy).toHaveBeenCalledTimes(1);
+    // The cancelled pre-transfer read answers late; it changes nothing.
+    release({ name: "msa", document: "# d", published: false });
+    await stale;
+    expect(qc.getQueryData<Language>(key)?.published).toBe(true);
+  });
+
+  it("rejects when the read fails, so the caller knows it got nothing", async () => {
+    const qc = makeClient();
+    vi.spyOn(globalThis, "fetch").mockResolvedValue(
+      new Response("down", { status: 503 })
+    );
+    await expect(fetchLanguageNow(qc, "msa", "acme")).rejects.toThrow();
   });
 });
