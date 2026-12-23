@@ -8,6 +8,10 @@ import {
 import { publishedAfterTransfer } from "@/lib/language-identity";
 import * as languagesApi from "@/lib/languages-api";
 import type {
+  LanguageCodeTransferResult,
+  LanguageOwner,
+} from "@/lib/languages-api";
+import type {
   Language,
   LanguageVariant,
   OrgDefaultLanguage,
@@ -268,8 +272,10 @@ export function useLanguageRegistry() {
 }
 
 // Read a language from the server now, bypassing the cache. Unlike a query's
-// refetch(), this rejects when the read fails, so a caller can tell a fresh
-// row from the stale cached one. The result also lands in the cache.
+// refetch(), this rejects when the read fails or times out, so a caller can
+// tell a fresh row from the stale cached one. The result also lands in the
+// cache. (If something else cancels this read, fetchQuery resolves with the
+// cached row instead; nothing does while a transfer is settling.)
 //
 // It cancels any read of the row already in flight first: fetchQuery would
 // otherwise join that read, and one that started before a transfer finished
@@ -277,14 +283,63 @@ export function useLanguageRegistry() {
 export async function fetchLanguageNow(
   qc: QueryClient,
   name: string,
-  org: string | null
+  org: string | null,
+  timeoutMs: number = REREAD_TIMEOUT_MS
 ): Promise<Language> {
   await qc.cancelQueries({ queryKey: keys.language(name, org), exact: true });
   return qc.fetchQuery({
     queryKey: keys.language(name, org),
-    queryFn: ({ signal }) => languagesApi.getLanguage(name, signal, org),
+    queryFn: ({ signal }) =>
+      withTimeout(signal, timeoutMs, (s) =>
+        languagesApi.getLanguage(name, s, org)
+      ),
     staleTime: 0,
+    // Run even while the browser reports offline: a paused fetch would never
+    // start its timer and could hold a transfer pending (#372 review).
+    networkMode: "always",
   });
+}
+
+// How long a post-transfer re-read may take (#372). The transfer counts as
+// pending until its re-reads finish, and saves on every open Languages page
+// wait for it, so a read that never returns must not hold them forever.
+export const REREAD_TIMEOUT_MS = 10_000;
+
+/** A read abandoned after its time limit (#372). */
+export class ReadTimeoutError extends Error {
+  constructor(ms: number) {
+    super(
+      `The language didn't load within ${Math.round(ms / 1000)} seconds. Select it again to reload.`
+    );
+    this.name = "ReadTimeoutError";
+  }
+}
+
+// Run `run` with a signal that aborts when `parent` does or after `ms`, and
+// reject at `ms` even if the request ignores the abort.
+async function withTimeout<T>(
+  parent: AbortSignal,
+  ms: number,
+  run: (signal: AbortSignal) => Promise<T>
+): Promise<T> {
+  const ctrl = new AbortController();
+  const onAbort = () => ctrl.abort(parent.reason);
+  if (parent.aborted) ctrl.abort(parent.reason);
+  else parent.addEventListener("abort", onAbort, { once: true });
+  let timer: ReturnType<typeof setTimeout> | undefined;
+  const timedOut = new Promise<never>((_, reject) => {
+    timer = setTimeout(() => {
+      const err = new ReadTimeoutError(ms);
+      ctrl.abort(err);
+      reject(err);
+    }, ms);
+  });
+  try {
+    return await Promise.race([run(ctrl.signal), timedOut]);
+  } finally {
+    clearTimeout(timer);
+    parent.removeEventListener("abort", onAbort);
+  }
 }
 
 // After a transfer, make the cached row for the target agree with the
@@ -341,6 +396,8 @@ export interface LanguageCodeTransfer {
    * or null for the user's own org. Not always equal to `org`.
    */
   cacheOrg: string | null;
+  /** The signed-in user's org: what a null cache org stands for. */
+  sessionOrg: string | null;
 }
 
 // One key for every transfer mutation, so any page instance can see one is
@@ -379,19 +436,43 @@ function activeOtherLanguageRows(
   return rows;
 }
 
+// An open row's re-read failed or timed out (#372). If the transfer succeeded
+// and this row is the copy the worker says it unpublished, say so: a stale
+// `published: true` would make every save on it conflict (409) until it was
+// reselected. Only that copy: another row that merely holds the code may be
+// live (the worker never touched it), and pinning it false would let its
+// next save unpublish it (#374 review). After a failed transfer, or when the
+// worker named no previous owner, leave the row: a stale `true` loses nothing.
+async function afterFailedReread(
+  qc: QueryClient,
+  name: string,
+  org: string | null,
+  previousOwner: LanguageOwner | null,
+  sessionOrg: string | null
+): Promise<void> {
+  if (!previousOwner) return;
+  if (name !== previousOwner.language) return;
+  if ((org ?? sessionOrg) !== previousOwner.org) return;
+  await pinCachedPublished(qc, name, org, false).catch(() => {});
+}
+
 // Everything that must happen after a transfer happens here, in the
 // mutation's own handlers, not in the page that started it (bench round 4,
 // Frank): the page can be left and reopened while a transfer runs, and a
 // reopened page would never hear from a handler on the old one. TanStack
 // awaits these handlers before the mutation stops being pending, so a page
 // that waits on the pending state reads a cache that already agrees.
-export function transferLanguageCodeMutationOptions(qc: QueryClient) {
+export function transferLanguageCodeMutationOptions(
+  qc: QueryClient,
+  // Tests shorten it; the app uses the default.
+  rereadTimeoutMs: number = REREAD_TIMEOUT_MS
+) {
   return {
     mutationKey: TRANSFER_MUTATION_KEY,
     mutationFn: ({ key, org, language }: LanguageCodeTransfer) =>
       languagesApi.transferLanguageCode(key, { org, language }),
     onSettled: async (
-      _data: unknown,
+      data: LanguageCodeTransferResult | undefined,
       error: unknown,
       v: LanguageCodeTransfer
     ) => {
@@ -408,7 +489,12 @@ export function transferLanguageCodeMutationOptions(qc: QueryClient) {
       };
       if (error) {
         try {
-          const row = await fetchLanguageNow(qc, v.language, v.cacheOrg);
+          const row = await fetchLanguageNow(
+            qc,
+            v.language,
+            v.cacheOrg,
+            rereadTimeoutMs
+          );
           reread = { ok: true, published: row.published === true };
         } catch {
           // Leave ok: false; publishedAfterTransfer decides.
@@ -424,10 +510,19 @@ export function transferLanguageCodeMutationOptions(qc: QueryClient) {
       // the worker has made it a draft. Pages take `published` from the cache
       // when a transfer settles, so this read must land first, or the former
       // owner's next save asks to publish and gets a 409 (bench round 5, Frank).
-      // A failed read leaves the old row: saves 409 until a reload, nothing lost.
+      // Each read is time-limited (#372), so the transfer can't stay pending
+      // on one that never returns.
       await Promise.all(
         activeOtherLanguageRows(qc, v).map(([name, org]) =>
-          fetchLanguageNow(qc, name, org).catch(() => {})
+          fetchLanguageNow(qc, name, org, rereadTimeoutMs).catch(() =>
+            afterFailedReread(
+              qc,
+              name,
+              org,
+              error ? null : (data?.previousOwner ?? null),
+              v.sessionOrg
+            )
+          )
         )
       );
       void qc.invalidateQueries({ queryKey: ["languages"] });

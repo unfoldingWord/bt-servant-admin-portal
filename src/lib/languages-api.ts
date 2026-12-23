@@ -369,11 +369,25 @@ export async function getLanguageRegistry(
 }
 
 // Super-admin only (the portal server refuses anyone else with 403).
+/** Who held a code before a transfer, as the worker reports it. */
+export interface LanguageOwner {
+  org: string;
+  language: string;
+}
+
+export interface LanguageCodeTransferResult {
+  /**
+   * The copy the worker unpublished (`previous_owner`), or null when there
+   * was none or the response didn't say.
+   */
+  previousOwner: LanguageOwner | null;
+}
+
 export async function transferLanguageCode(
   key: string,
   target: { org: string; language: string },
   signal?: AbortSignal
-): Promise<void> {
+): Promise<LanguageCodeTransferResult> {
   const res = await fetch(
     `/api/config/language-registry/${encodeURIComponent(key)}/transfer`,
     {
@@ -398,4 +412,17 @@ export async function transferLanguageCode(
       typeof data?.error === "string" ? data.error : `status ${res.status}`;
     throw new Error(`Transfer failed: ${detail}`);
   }
+  const body = (await res.json().catch(() => null)) as {
+    previous_owner?: unknown;
+  } | null;
+  const prev = body?.previous_owner as
+    | Partial<LanguageOwner>
+    | null
+    | undefined;
+  return {
+    previousOwner:
+      prev && typeof prev.org === "string" && typeof prev.language === "string"
+        ? { org: prev.org, language: prev.language }
+        : null,
+  };
 }
