@@ -1,0 +1,5 @@
+# #365: crawling stays allowed for now so search engines can fetch the
+# page and see its noindex. Switch to Disallow: / only once Search Console
+# shows admin.btservant.ai excluded by the noindex tag.
+User-agent: *
+Allow: /
