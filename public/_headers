@@ -1,0 +1,5 @@
+# #365: keep the admin portal out of search results. Applies to every
+# static response (HTML shell, SPA fallback, assets, robots.txt); /api/*
+# runs the worker first, which sets the same header itself (worker/index.ts).
+/*
+  X-Robots-Tag: noindex, nofollow

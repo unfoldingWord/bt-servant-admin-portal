@@ -26,9 +26,11 @@ import {
   errorResponse,
   requireSameOrigin,
 } from "./helpers";
+import { withNoIndex } from "./noindex";
 import { handleShareConfig } from "./share-config";
 
-export default {
+/** Every `/api/*` route. Wrapped by the default export below. */
+const router = {
   async fetch(request: Request, env: Env): Promise<Response> {
     const url = new URL(request.url);
 
@@ -156,5 +158,11 @@ export default {
 
     // Non-API routes are handled by the static asset serving (SPA mode)
     return new Response("Not found", { status: 404 });
+  },
+};
+
+export default {
+  async fetch(request: Request, env: Env): Promise<Response> {
+    return withNoIndex(await router.fetch(request, env));
   },
 };
